@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3 uid="uid://library_itch_scene"]
+
+[ext_resource type="Script" path="res://plugins/itch/core/library_itch.gd" id="1"]
+
+[node name="LibraryItch" type="Node"]
+script = ExtResource("1")
