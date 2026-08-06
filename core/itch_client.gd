@@ -16,7 +16,10 @@ extends NodeThread
 ## butler update that changes a field, diff against that spec.
 
 const broth_base := "https://broth.itch.zone/butler"
-const butler_dir := "user://plugins/itch/assets/butler"
+## Persistent storage for the downloaded butler binary + butler.db. Kept OUT
+## of user://plugins/<id>/ because OGPU wipes that directory (and everything
+## inside it) whenever the plugin is updated or re-extracted.
+const butler_dir := "user://butler"
 const CACHE_DIR := "itch"
 
 enum STATE {
@@ -69,7 +72,9 @@ func _ready() -> void:
 
 ## Bootstraps the butler binary if it isn't present, then spawns butlerd.
 func bootstrap() -> void:
-	var butler_bin := "/".join([ProjectSettings.globalize_path(butler_dir), "butler"])
+	var butler_dir_global := ProjectSettings.globalize_path(butler_dir)
+	_migrate_butler(butler_dir_global)
+	var butler_bin := "/".join([butler_dir_global, "butler"])
 	if not FileAccess.file_exists(butler_bin):
 		logger.info("The butler binary wasn't found. Trying to install it.")
 		var success := await _install_butler()
@@ -79,7 +84,7 @@ func bootstrap() -> void:
 			return
 		logger.info("Successfully installed butler")
 
-	var dbpath := "/".join([ProjectSettings.globalize_path("user://plugins/itch/assets"), "butler.db"])
+	var dbpath := "/".join([butler_dir_global, "butler.db"])
 	var args := [
 		"daemon",
 		"--json",
@@ -98,6 +103,27 @@ func bootstrap() -> void:
 	client_started = true
 	state = STATE.WAITING_HANDSHAKE
 	bootstrap_finished.emit()
+
+
+## Moves a butler install left over in the plugin directory (OGPU wipes
+## plugins/<id>/ on every plugin update, which is why older builds kept
+## losing butler) to the persistent user://butler location.
+func _migrate_butler(dest_dir: String) -> void:
+	var old_dir := ProjectSettings.globalize_path("user://plugins/itch/assets/butler")
+	if old_dir == dest_dir:
+		return
+	if not DirAccess.dir_exists_absolute(old_dir):
+		return
+	if not FileAccess.file_exists("/".join([old_dir, "butler"])):
+		return
+	if FileAccess.file_exists("/".join([dest_dir, "butler"])):
+		return
+	DirAccess.make_dir_recursive_absolute(dest_dir)
+	for file in ["butler", "7z.so", "libc7zip.so"]:
+		var src := "/".join([old_dir, file])
+		if FileAccess.file_exists(src):
+			DirAccess.copy_absolute(src, "/".join([dest_dir, file]))
+	logger.info("Migrated butler from " + old_dir + " to " + dest_dir)
 
 
 ## Downloads a butler binary for this platform from itch's broth distribution
