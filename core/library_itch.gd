@@ -84,7 +84,7 @@ func _load_library(caching_flags: int = Cache.FLAGS.LOAD | Cache.FLAGS.SAVE) -> 
 		return []
 
 	logger.info("Fetching itch.io library...")
-	var owned: Array = await itch.get_owned_games(false)
+	var owned: Array = await itch.get_owned_games()
 	var caves: Array = await itch.get_caves()
 
 	var caves_by_game_id := {}
