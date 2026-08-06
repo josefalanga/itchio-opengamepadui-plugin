@@ -1,7 +1,7 @@
 {
   "plugin.id": "itch",
   "plugin.name": "itch.io",
-  "plugin.version": "0.1.5",
+  "plugin.version": "0.1.6",
   "plugin.min-api-version": "1.1.0",
   "plugin.link": "https://github.com/YOUR_USERNAME/OpenGamepadUI-itch",
   "plugin.source": "https://github.com/YOUR_USERNAME/OpenGamepadUI-itch",
