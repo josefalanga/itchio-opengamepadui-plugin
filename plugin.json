@@ -3,12 +3,12 @@
   "plugin.name": "itch.io",
   "plugin.version": "0.1.8",
   "plugin.min-api-version": "1.1.0",
-  "plugin.link": "https://github.com/YOUR_USERNAME/OpenGamepadUI-itch",
-  "plugin.source": "https://github.com/YOUR_USERNAME/OpenGamepadUI-itch",
+  "plugin.link": "https://github.com/josefalanga/itchio-opengamepadui-plugin",
+  "plugin.source": "https://github.com/josefalanga/itchio-opengamepadui-plugin",
   "plugin.description": "itch.io library for OpenGamepadUI. Browse, install, update, and launch your itch.io games using butlerd, itch's official JSON-RPC launcher daemon.",
   "store.tags": ["library", "itch.io", "indie"],
   "store.images": [],
-  "author.name": "First Last",
-  "author.email": "person@example.com",
+  "author.name": "Jose Falanga",
+  "author.email": "jose.falanga@gmail.com",
   "entrypoint": "plugin.gd"
 }
