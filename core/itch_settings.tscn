@@ -42,6 +42,11 @@ layout_mode = 2
 autowrap_mode = 2
 text = "Get an API key from https://itch.io/user/settings/api-keys"
 
+[node name="FilterUnsupported" type="CheckBox" parent="VBoxContainer"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Only show games available on this platform"
+
 [node name="SaveButton" type="Button" parent="VBoxContainer"]
 unique_name_in_owner = true
 layout_mode = 2

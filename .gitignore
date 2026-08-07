@@ -1,2 +1,5 @@
 .godot
 dist
+*.uid
+*.remap
+*.import
