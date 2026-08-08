@@ -60,7 +60,7 @@ $(PLUGINS_DIR)/$(PLUGIN_ID): $(OPENGAMEPAD_UI_BASE)
 export_preset: $(OPENGAMEPAD_UI_BASE) ## Configure plugin export preset
 	$(eval LAST_PRESET=$(shell grep -oEi '^\[preset\.([0-9]+)]' $(EXPORT_PRESETS) | tail -n 1))
 	$(eval LAST_PRESET_NUM=$(shell echo "$(LAST_PRESET)" | grep -oE '([0-9]+)'))
-	$(eval PRESET_NUM=$(shell echo "$(LAST_PRESET_NUM)+1" | bc))
+	$(eval PRESET_NUM=$(shell echo "$$(($(LAST_PRESET_NUM)+1))"))
 	@if grep 'name="$(PLUGIN_NAME)"' $(EXPORT_PRESETS) > /dev/null; then \
 		echo "Export preset already configured"; \
 	else \
