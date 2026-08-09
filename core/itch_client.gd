@@ -463,23 +463,26 @@ func _fetch_collection_games(profile_id: int, collections: Array) -> Array:
 
 
 ## Returns every installed game (a "cave" in butlerd terminology).
-func get_caves() -> Array:
+## Returns `null` when butlerd is unreachable or the call errored, so callers
+## can tell a genuine "no games installed" (`[]`) apart from a transient
+## failure.
+func get_caves() -> Variant:
 	return await thread_group.exec(_get_caves)
 
 
-func _get_caves() -> Array:
+func _get_caves() -> Variant:
 	var params := {}
 	var res := await _rpc_call("Fetch.Caves", params)
 	if "error" in res:
 		logger.warn("Fetch.Caves failed: " + str(res["error"]))
-		return []
+		return null
 	if res.get("stale", false):
 		logger.info("Caves are stale. Refreshing from itch.io.")
 		params["fresh"] = true
 		res = await _rpc_call("Fetch.Caves", params)
 		if "error" in res:
 			logger.warn("Fetch.Caves (fresh) failed: " + str(res["error"]))
-			return []
+			return null
 	return res.get("items", [])
 
 
