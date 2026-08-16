@@ -1,5 +1,6 @@
 .godot
 dist
+.deckcheck
 *.uid
 *.remap
 *.import
