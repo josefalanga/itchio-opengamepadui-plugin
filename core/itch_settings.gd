@@ -100,7 +100,6 @@ func _on_save_button() -> void:
 
 	if method == 0:
 		# API key login
-		settings_manager.set_value("plugin.itch", "cookie", "")
 		settings_manager.set_value("plugin.itch", "username", "")
 		var api_key: String = api_key_box.text.strip_edges()
 		settings_manager.set_value("plugin.itch", "api_key", api_key)
@@ -112,7 +111,6 @@ func _on_save_button() -> void:
 		var uname: String = username_box.text.strip_edges()
 		var password: String = password_box.text
 		settings_manager.set_value("plugin.itch", "username", uname)
-		settings_manager.set_value("plugin.itch", "cookie", "")
 		if uname == "" or password == "":
 			return
 		itch.login_with_password(uname, password)
