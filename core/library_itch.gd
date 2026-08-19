@@ -509,7 +509,7 @@ func _load_library(caching_flags: int = Cache.FLAGS.LOAD | Cache.FLAGS.SAVE) -> 
 					cached_installed = true
 					break
 			var attempts := 0
-			while cached_installed and attempts < BUTLERD_BOOT_MAX_ATTEMPTS and (caves == null or (caves.is_empty() and itch.state != ItchClient.STATE.CONNECTED)):
+			while cached_installed and attempts < BUTLERD_BOOT_MAX_ATTEMPTS and (caves == null or (caves.is_empty() and itch.connection_state != ItchClient.STATE.CONNECTED)):
 				await get_tree().create_timer(BUTLERD_BOOT_RETRY_DELAY_SEC).timeout
 				caves = await itch.get_caves()
 				attempts += 1
