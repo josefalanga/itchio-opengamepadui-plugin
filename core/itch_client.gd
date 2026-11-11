@@ -20,6 +20,10 @@ const broth_base := "https://broth.itch.zone/butler"
 ## dropdown ("bubble-tower-linux.zip  (31.3 MB)"). Shared with the library so
 ## the value the user picks can be matched back to the upload it came from.
 const UPLOAD_SIZE_SEPARATOR := "  ("
+## install() option key carrying the GameUpdateChoice (upload + build) that
+## butlerd's CheckUpdate picked for a cave. Without it butlerd's Install.Queue
+## re-uses the cave's CURRENT build, so the "update" reinstalls the old build.
+const UPDATE_CHOICE_OPTION := "update_choice"
 ## Persistent storage for the downloaded butler binary + butler.db. Kept OUT
 ## of user://plugins/<id>/ because OGPU wipes that directory (and everything
 ## inside it) whenever the plugin is updated or re-extracted.
@@ -723,7 +727,17 @@ func _check_updates(cave_ids: Array) -> Array:
 	if "error" in res:
 		logger.warn("CheckUpdate failed: " + str(res["error"]))
 		return []
-	return res.get("updates", [])
+	# A single cave failing its check (missing receipt, API error, ...) only
+	# shows up here, while the rest of the result stays valid.
+	var warnings: Variant = res.get("warnings", null)
+	if warnings is Array:
+		for warning in warnings:
+			logger.warn("CheckUpdate warning: " + str(warning))
+	var updates: Variant = res.get("updates", null)
+	if not updates is Array:
+		return []
+	logger.info("CheckUpdate found " + str(updates.size()) + " update(s) for caves " + str(cave_ids if not cave_ids.is_empty() else "(all)"))
+	return updates
 
 
 ## Installs (or updates, if a caveId is given) the given game.
@@ -775,9 +789,11 @@ func _resolve_cave(game: Dictionary, cave_id: String) -> String:
 	return ""
 
 
-## Asks butlerd to queue an install of `upload` for `game`.
+## Asks butlerd to queue an install of `upload` for `game`. `build` may be
+## empty: fresh installs then get the upload's latest build, while updates of
+## an existing cave would get the cave's current build again.
 func _queue_install(
-	game: Dictionary, upload: Dictionary, location_id: String, reason: String, cave_id: String
+	game: Dictionary, upload: Dictionary, build: Dictionary, location_id: String, reason: String, cave_id: String
 ) -> Dictionary:
 	var queue_params := {
 		"game": game,
@@ -786,9 +802,37 @@ func _queue_install(
 		"reason": reason,
 		"queueDownload": true,
 	}
+	if not build.is_empty():
+		queue_params["build"] = build
 	if cave_id != "":
 		queue_params["caveId"] = cave_id
 	return await _rpc_call("Install.Queue", queue_params)
+
+
+## Picks the compatible upload to install: the one the user chose in the
+## install-options dialog when given, butlerd's first compatible one otherwise.
+## Returns {} when the game has no compatible upload.
+func _choose_compatible_upload(game_id: int, options: Dictionary) -> Dictionary:
+	var uploads := await _get_compatible_uploads(game_id)
+	if uploads.is_empty():
+		return {}
+	var chosen_upload: Variant = options.get("upload", null)
+	if chosen_upload == null:
+		return uploads[0]
+	var picked := _pick_upload(uploads, str(chosen_upload))
+	if picked.is_empty():
+		logger.warn("Selected upload '" + str(chosen_upload) + "' not found. Using default upload.")
+		return uploads[0]
+	return picked
+
+
+## The build of a GameUpdateChoice, or {} for non-wharf uploads (butlerd sends
+## null there).
+static func update_choice_build(update_choice: Dictionary) -> Dictionary:
+	var build: Variant = update_choice.get("build", null)
+	if build is Dictionary:
+		return build
+	return {}
 
 
 ## itch.io's answer when butlerd asks for a build without a download key the
@@ -821,8 +865,16 @@ func _install(game: Dictionary, cave_id: String, options: Dictionary) -> bool:
 	cave_id = await _resolve_cave(game, cave_id)
 	var reason := "update" if cave_id != "" else "install"
 
-	var uploads := await _get_compatible_uploads(game_id)
-	if uploads.is_empty():
+	var upload: Dictionary
+	var build: Dictionary = {}
+	var update_choice: Dictionary = options.get(UPDATE_CHOICE_OPTION, {})
+	if reason == "update" and not update_choice.is_empty():
+		upload = update_choice.get("upload", {})
+		build = update_choice_build(update_choice)
+		logger.info("Updating cave " + cave_id + " to upload " + str(upload.get("id", 0)) + ", build " + str(build.get("id", "none")))
+	else:
+		upload = await _choose_compatible_upload(game_id, options)
+	if upload.is_empty():
 		logger.error("No compatible uploads found for game id " + str(game_id))
 		emit_signal.call_deferred("app_installed", cave_id, false)
 		emit_signal.call_deferred(
@@ -832,29 +884,19 @@ func _install(game: Dictionary, cave_id: String, options: Dictionary) -> bool:
 			"No compatible upload found for this game."
 		)
 		return false
-	var upload: Dictionary = uploads[0]
-	# Respect the upload the user picked in the install-options dialog, when
-	# one was offered (the game has more than one compatible upload).
-	var chosen_upload: Variant = options.get("upload", null)
-	if chosen_upload != null:
-		var picked := _pick_upload(uploads, str(chosen_upload))
-		if picked.is_empty():
-			logger.warn("Selected upload '" + str(chosen_upload) + "' not found. Using default upload.")
-		else:
-			upload = picked
 
 	var location_id: String = options.get("install_location_id", "") as String
 	if location_id == "":
 		location_id = await _ensure_install_location()
 
-	var queue_res := await _queue_install(game, upload, location_id, reason, cave_id)
+	var queue_res := await _queue_install(game, upload, build, location_id, reason, cave_id)
 	# butlerd sends the build request without an itch.io download key when its
 	# database doesn't hold one for this game, and itch.io answers "you must buy
 	# this game to download". Sync the owned keys and give it one more try.
 	if _is_missing_download_key_error(queue_res):
 		logger.info("Install of game " + str(game_id) + " was rejected for lack of a download key. Syncing owned keys and retrying.")
 		await _sync_owned_keys()
-		queue_res = await _queue_install(game, upload, location_id, reason, cave_id)
+		queue_res = await _queue_install(game, upload, build, location_id, reason, cave_id)
 	if "error" in queue_res:
 		var queue_error: String = _rpc_error_message(queue_res)
 		logger.error("Install.Queue failed: " + str(queue_res["error"]))

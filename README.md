@@ -24,6 +24,17 @@ unpublished plugin. If you're distributing this plugin publicly, switching
 to OAuth is worth doing — see `Profile.LoginWithOAuthCode` in the
 [butlerd launcher guide](https://itch.io/docs/butler/launcher-integration.html).
 
+## Updates
+
+Installed games are checked for updates (butlerd's `CheckUpdate`) every 10
+minutes in the background, and again whenever a game's page is opened, so a
+freshly pushed build shows up as soon as you look at the game. When one is
+available, an Update icon appears next to Uninstall on the game's page.
+OpenGamepadUI has no update button of its own, so the plugin adds it there.
+
+Updates install the exact upload and build butlerd found, so `butler push`
+builds on the same channel are picked up as direct updates.
+
 ## Requirements
 
 See the [OpenGamepadUI requirements](https://github.com/ShadowBlip/OpenGamepadUI#requirements).
@@ -73,8 +84,6 @@ running instance, so a few corners are simplifications rather than the
   OpenGamepadUI's themed widget set (the one the built-in Steam plugin's
   settings scene uses), since this was written without editor access to
   those theme resources.
-- **`has_update()`** always returns `false` — wiring up `CheckUpdate` (and
-  periodic background polling) is a natural next step.
 - **No progress→UI wiring.** `install_progressed` is re-emitted from raw
   butlerd notifications but not yet mapped back to a `LibraryLaunchItem`
   through `LibraryManager` (see the TODO in `library_itch.gd`).
@@ -85,5 +94,6 @@ running instance, so a few corners are simplifications rather than the
 plugin.gd            entrypoint; wires client + library + settings menu
 core/itch_client.gd   spawns butlerd, speaks JSON-RPC 2.0 over TCP to it
 core/library_itch.gd  extends Library; turns butlerd data into LibraryLaunchItems
+core/launch_menu_update_button.gd  adds an Update button to the game launch menu
 core/itch_settings.*  API key entry screen
 ```

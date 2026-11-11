@@ -1,7 +1,10 @@
 extends Library
 
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
+const LaunchMenuUpdateButton := preload("res://plugins/itch/core/launch_menu_update_button.gd")
 const _apps_cache_file: String = "apps.json"
+## How often every installed cave is checked for updates in the background.
+const UPDATE_CHECK_INTERVAL_SEC := 600.0
 
 var settings_manager := load("res://core/global/settings_manager.tres") as SettingsManager
 
@@ -16,9 +19,10 @@ var _active_item: LibraryLaunchItem
 var _launch_watch := {}
 ## pids already diagnosed, so a failed game is only reported once.
 var _diagnosed_pids := {}
-## caveId -> true when butlerd reports an update for that cave. Refreshed in the
-## background by CheckUpdate so has_update() stays cheap and synchronous.
-var _update_flags := {}
+## caveId -> butlerd GameUpdate (with its upload/build choices) for every cave
+## that has an update. Refreshed in the background by CheckUpdate so
+## has_update() stays cheap and synchronous.
+var _available_updates_by_cave_id := {}
 
 
 func _ready() -> void:
@@ -39,14 +43,19 @@ func _ready() -> void:
 		watch_timer.autostart = true
 		watch_timer.timeout.connect(_check_failed_launches)
 		add_child(watch_timer)
-	# Keep the has_update() flags fresh in the background (CheckUpdate hits the
-	# itch.io API, so it must never run on the UI thread or per-library-load).
+	# Keep has_update() fresh in the background (CheckUpdate hits the itch.io
+	# API, so it must never run on the UI thread or per-library-load).
 	var update_timer := Timer.new()
-	update_timer.wait_time = 600.0
+	update_timer.wait_time = UPDATE_CHECK_INTERVAL_SEC
 	update_timer.autostart = true
-	update_timer.timeout.connect(_refresh_update_flags)
+	update_timer.timeout.connect(_refresh_available_updates)
 	add_child(update_timer)
-	_refresh_update_flags.call_deferred()
+	_refresh_available_updates.call_deferred()
+	# OpenGamepadUI has no update button of its own, so the plugin adds one.
+	var update_button := LaunchMenuUpdateButton.new()
+	update_button.library = self
+	update_button.update_check_requested.connect(_on_update_button_update_check_requested)
+	add_child(update_button)
 
 
 func get_library_launch_items() -> Array[LibraryLaunchItem]:
@@ -162,21 +171,39 @@ func install_to(item: LibraryLaunchItem, location = null, options: Dictionary = 
 	logger.info("Install of '" + item.name + "' completed with status: " + str(success))
 	if success:
 		_refresh_library_menu(item)
-		_refresh_update_flags.call_deferred()
+		_refresh_available_updates.call_deferred()
 
 
 func update(item: LibraryLaunchItem) -> void:
 	var game := (item.metadata.get("game", {}) as Dictionary)
+	var cave_id := item.provider_app_id
 	_active_item = item
-	var success: bool = await itch.install(game, item.provider_app_id)
+	if not _available_updates_by_cave_id.has(cave_id):
+		await refresh_update_for_item(item)
+	var options := {}
+	var update_choice := _best_update_choice(_available_updates_by_cave_id.get(cave_id, {}))
+	if update_choice.is_empty():
+		logger.warn("No update choice known for '" + item.name + "' (cave " + cave_id + "). butlerd will reinstall the current build.")
+	else:
+		options[ItchClient.UPDATE_CHOICE_OPTION] = update_choice
+	var success: bool = await itch.install(game, cave_id, options)
 	if success:
+		_available_updates_by_cave_id.erase(cave_id)
 		await _refresh_installed_item(item, game)
 	_active_item = null
 	update_completed.emit(item, success)
 	logger.info("Update of '" + item.name + "' completed with status: " + str(success))
 	if success:
 		_refresh_library_menu(item)
-		_refresh_update_flags.call_deferred()
+
+
+## butlerd sorts a GameUpdate's choices by confidence, best first. Returns {}
+## when there is no update or it carries no choices.
+static func _best_update_choice(game_update: Dictionary) -> Dictionary:
+	var choices: Variant = game_update.get("choices", null)
+	if not choices is Array or choices.is_empty():
+		return {}
+	return choices[0]
 
 
 ## OpenGamepadUI's library menu doesn't re-render after an install or
@@ -317,20 +344,36 @@ func uninstall(item: LibraryLaunchItem) -> void:
 	uninstall_completed.emit(item, success)
 	logger.info("Uninstall of '" + item.name + "' completed with status: " + str(success))
 	if success:
-		_update_flags.erase(cave_id)
+		_available_updates_by_cave_id.erase(cave_id)
 		_refresh_library_menu(item)
 		_restore_launch_focus()
 
 
 ## itch.io's update availability comes from butlerd's CheckUpdate call, which
 ## is async and hits the itch.io API, so it runs in the background and results
-## are cached per cave id. LibraryManager/OGPU's core doesn't poll this today,
-## but implementations that do will get a cheap, synchronous answer.
-func has_update(_item: LibraryLaunchItem) -> bool:
-	var cave_id: String = _item.provider_app_id
+## are cached per cave id. OGPU's core never polls this, so the plugin's own
+## LaunchMenuUpdateButton reads it.
+func has_update(item: LibraryLaunchItem) -> bool:
+	var cave_id: String = item.provider_app_id
 	if cave_id == "":
 		return false
-	return _update_flags.get(cave_id, false) as bool
+	return _available_updates_by_cave_id.has(cave_id)
+
+
+## Checks a single installed game for updates right now, so a freshly pushed
+## build shows up when the user opens the game instead of on the next
+## background check.
+func refresh_update_for_item(item: LibraryLaunchItem) -> void:
+	var cave_id: String = item.provider_app_id
+	if cave_id == "" or not item.installed or not itch.is_logged_in:
+		return
+	var updates: Array = await itch.check_updates([cave_id])
+	if updates.is_empty():
+		_available_updates_by_cave_id.erase(cave_id)
+		logger.info("No update available for '" + item.name + "' (cave " + cave_id + ")")
+		return
+	_available_updates_by_cave_id[cave_id] = updates[0]
+	_log_available_update(updates[0])
 
 
 ## Moves an install to another location. butlerd has no move RPC (the official
@@ -354,31 +397,47 @@ func move(item: LibraryLaunchItem, to_location: Library.InstallLocation) -> void
 	move_completed.emit(item, install_ok)
 	if install_ok:
 		_refresh_library_menu(item)
-		_refresh_update_flags.call_deferred()
+		_refresh_available_updates.call_deferred()
 
 
-## Refresh the caveId -> update-available map from butlerd's CheckUpdate. Runs
-## on the background thread (network + rate limits); pass no cave ids so it
-## respects each cave's snooze setting, like the official itch.io app.
-func _refresh_update_flags() -> void:
+## Refresh the caveId -> GameUpdate map from butlerd's CheckUpdate. Runs on the
+## background thread (network + rate limits); pass no cave ids so it respects
+## each cave's snooze setting, like the official itch.io app.
+func _refresh_available_updates() -> void:
 	if not itch.is_logged_in:
 		return
 	var updates: Array = await itch.check_updates()
-	var flags := {}
+	var updates_by_cave_id := {}
 	for u in updates:
-		var update: Dictionary = u
-		var cave_id: String = update.get("caveId", "")
+		var game_update: Dictionary = u
+		var cave_id: String = game_update.get("caveId", "")
 		if cave_id != "":
-			flags[cave_id] = true
-	_update_flags = flags
-	logger.debug("Refreshed update flags for " + str(flags.size()) + " game(s)")
+			updates_by_cave_id[cave_id] = game_update
+			_log_available_update(game_update)
+	_available_updates_by_cave_id = updates_by_cave_id
+	logger.info("Refreshed available updates: " + str(updates_by_cave_id.size()) + " game(s) can be updated")
+
+
+func _on_update_button_update_check_requested(item: LibraryLaunchItem) -> void:
+	refresh_update_for_item(item)
+
+
+func _log_available_update(game_update: Dictionary) -> void:
+	var title: String = game_update.get("game", {}).get("title", "?")
+	var choice := _best_update_choice(game_update)
+	var build := ItchClient.update_choice_build(choice)
+	logger.info(
+		"Update available for '" + title + "' (cave " + str(game_update.get("caveId", "")) + ", direct: "
+		+ str(game_update.get("direct", false)) + "): upload " + str(choice.get("upload", {}).get("id", 0))
+		+ ", build " + str(build.get("id", "none"))
+	)
 
 
 func _on_logged_in(status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -> void:
 	if status != ItchClient.LOGIN_STATUS.OK:
 		return
 	logger.info("Logged in. Refreshing itch.io library.")
-	_refresh_update_flags.call_deferred()
+	_refresh_available_updates.call_deferred()
 	var items: Array = await _load_library(Cache.FLAGS.SAVE)
 	for i in items:
 		var item: LibraryLaunchItem = i
