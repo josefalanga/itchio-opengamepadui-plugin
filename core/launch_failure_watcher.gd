@@ -13,6 +13,8 @@ const ModalDialog := preload("res://plugins/itch/core/modal_dialog.gd")
 const CHECK_INTERVAL_SEC := 2.0
 ## How long a game may run without a window before it counts as failed.
 const STARTUP_GRACE_PERIOD_MS := 5000
+## Runtimes that run a game file given as an argument.
+const RUNTIME_COMMANDS: Array[String] = ["love", "java"]
 
 var launch_manager := load("res://core/global/launch_manager.tres") as LaunchManager
 var logger: Logger
@@ -27,11 +29,11 @@ func _ready() -> void:
 	var check_timer := Timer.new()
 	check_timer.wait_time = CHECK_INTERVAL_SEC
 	check_timer.autostart = true
-	check_timer.timeout.connect(_check_running_games)
+	check_timer.timeout.connect(_on_check_timer_timeout)
 	add_child(check_timer)
 
 
-func _check_running_games() -> void:
+func _on_check_timer_timeout() -> void:
 	var now_ms := Time.get_ticks_msec()
 	var running_pids := {}
 	for app in launch_manager.get_running():
@@ -90,9 +92,21 @@ func _diagnose_failed_start(item: LibraryLaunchItem) -> String:
 	var missing_libraries := _missing_shared_libraries(command)
 	if missing_libraries != "":
 		return "Missing shared libraries: " + missing_libraries + ". Drop the .so files into " + LaunchResolver.user_library_dir() + " and launch again."
-	if item.args.size() > 0 and not FileAccess.file_exists(item.args[0]):
-		return "Game file not found: " + item.args[0] + ". Reinstall the game."
+	var game_file := _game_file_argument(item)
+	if game_file != "" and not FileAccess.file_exists(game_file):
+		return "Game file not found: " + game_file + ". Reinstall the game."
 	return "The game exited before opening a window. Command was: " + command
+
+
+## The file a runtime runs, e.g. the .jar in `java -jar game.jar`: its first
+## argument that isn't an option. "" for native games.
+func _game_file_argument(item: LibraryLaunchItem) -> String:
+	if not item.command.get_file() in RUNTIME_COMMANDS:
+		return ""
+	for arg in item.args:
+		if not arg.begins_with("-"):
+			return arg
+	return ""
 
 
 ## The libraries `ldd` reports as "libfoo.so => not found", comma separated.

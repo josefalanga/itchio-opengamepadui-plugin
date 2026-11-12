@@ -9,7 +9,6 @@ const ITCH_ICON := preload("res://plugins/itch/assets/itch.svg")
 
 var settings_manager := load("res://core/global/settings_manager.tres") as SettingsManager
 var notification_manager := load("res://core/global/notification_manager.tres") as NotificationManager
-var library_manager := load("res://core/global/library_manager.tres") as LibraryManager
 
 @onready var itch: ItchClient = get_tree().get_first_node_in_group("itch_client")
 @onready var butler_status := $%Status as StatusPanel
@@ -31,8 +30,8 @@ func _ready() -> void:
 	_show_connected_status()
 	_show_logged_in_status(ItchClient.LOGIN_STATUS.OK if itch.is_logged_in else ItchClient.LOGIN_STATUS.INVALID_CREDENTIALS)
 	_load_saved_settings()
-	itch.bootstrap_finished.connect(_show_butler_status)
-	itch.client_ready.connect(_show_connected_status)
+	itch.bootstrap_finished.connect(_on_itch_bootstrap_finished)
+	itch.client_ready.connect(_on_itch_client_ready)
 	itch.logged_in.connect(_on_itch_logged_in)
 	itch.logged_out.connect(_on_itch_logged_out)
 	save_button.pressed.connect(_on_save_button_pressed)
@@ -80,6 +79,14 @@ func _show_inputs_for_login_method(login_method: int) -> void:
 	password_input.visible = not uses_api_key
 
 
+func _on_itch_bootstrap_finished() -> void:
+	_show_butler_status()
+
+
+func _on_itch_client_ready() -> void:
+	_show_connected_status()
+
+
 func _on_itch_logged_in(login_status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -> void:
 	_show_logged_in_status(login_status)
 	if login_status == ItchClient.LOGIN_STATUS.OK:
@@ -124,10 +131,9 @@ func _on_logout_button_pressed() -> void:
 	notification_manager.show(logout_notification)
 
 
-## The setting is read on every library load, so reloading applies it.
+## The library reloads itself when this or the other library settings change.
 func _on_filter_unsupported_toggle_toggled(pressed: bool) -> void:
 	_set_setting(SettingsKeys.FILTER_UNSUPPORTED, pressed)
-	library_manager.load_library("itch")
 
 
 func _on_show_purchases_toggle_toggled(pressed: bool) -> void:

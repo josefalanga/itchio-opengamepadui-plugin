@@ -55,6 +55,13 @@ func _on_launcher_state_exited(_to: State) -> void:
 	set_process(false)
 
 
+## The button lives in OpenGamepadUI's launch menu, so it has to go with the
+## plugin when it's disabled or updated.
+func _exit_tree() -> void:
+	if is_instance_valid(_update_button):
+		_update_button.queue_free()
+
+
 ## Re-evaluated every frame, like the launch menu's own buttons.
 func _process(_delta: float) -> void:
 	_update_button.visible = _shown_game_can_be_updated()
@@ -124,7 +131,7 @@ func _on_update_button_button_up() -> void:
 	var request := InstallManager.Request.new(library, item)
 	request.completed.connect(_on_update_request_completed.bind(item), CONNECT_ONE_SHOT)
 	install_manager.update(request)
-	_focus_launch_button()
+	focus_launch_button()
 
 
 func _on_update_request_completed(success: bool, item: LibraryLaunchItem) -> void:
@@ -133,15 +140,20 @@ func _on_update_request_completed(success: bool, item: LibraryLaunchItem) -> voi
 	_show_notification("Update " + outcome + " for " + item.name)
 
 
-## The button hides while the update runs, and Godot drops focus entirely
-## when the focused control hides, leaving the D-pad dead. The Play button
-## takes focus instead and shows the progress.
-func _focus_launch_button() -> void:
-	var launch_button := _launch_menu.get_node_or_null(LAUNCH_BUTTON_PATH) as Control
-	if launch_button == null:
-		logger.warn("Could not find the launch button to move focus to.")
+## Godot drops focus entirely when the focused control hides, which leaves the
+## D-pad dead. That happens to this button when an update starts, and to the
+## Uninstall button after uninstalling. The Play button takes focus instead.
+## Two frames let the launch menu hide its buttons first.
+func focus_launch_button() -> void:
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var launch_button: Control = null
+	if is_instance_valid(_launch_menu):
+		launch_button = _launch_menu.get_node_or_null(LAUNCH_BUTTON_PATH)
+	if launch_button == null or not launch_button.is_visible_in_tree():
+		logger.warn("No visible launch button to move focus to.")
 		return
-	launch_button.grab_focus.call_deferred()
+	launch_button.grab_focus()
 
 
 func _show_notification(text: String) -> void:

@@ -23,17 +23,25 @@ const CAVES_RETRY_ATTEMPTS := 10
 const CAVES_RETRY_INTERVAL_SEC := 0.5
 ## butlerd's platform names, by OS.get_name().
 const PLATFORM_BY_OS_NAME := {"Linux": "linux", "macOS": "osx", "Windows": "windows"}
-const LAUNCH_BUTTON_NODE_NAME := "LaunchButton"
+## Settings that change which games the library shows.
+const LIBRARY_CONTENT_SETTINGS: Array[String] = [
+	SettingsKeys.FILTER_UNSUPPORTED, SettingsKeys.SHOW_PURCHASES, SettingsKeys.HIDDEN_COLLECTIONS,
+]
 
 var settings_manager := load("res://core/global/settings_manager.tres") as SettingsManager
 var launch_resolver: LaunchResolver
 var update_tracker := UpdateTracker.new()
+var update_button := LaunchMenuUpdateButton.new()
 
 @onready var itch: ItchClient = get_tree().get_first_node_in_group("itch_client")
 
 ## OpenGamepadUI installs one game at a time, so a single slot is enough to
 ## tell which launch item butlerd's progress belongs to.
 var _installing_item: LibraryLaunchItem
+## Settings are often toggled several times in a row. Changes made while a
+## reload runs are applied by one more reload afterwards.
+var _reload_running := false
+var _reload_requested_again := false
 
 
 func _ready() -> void:
@@ -41,8 +49,9 @@ func _ready() -> void:
 	library_id = "itch"
 	logger_name = "itch"
 	logger = Log.get_logger(logger_name, log_level)
-	launch_resolver = LaunchResolver.new(logger)
+	launch_resolver = LaunchResolver.new(itch, logger)
 	itch.logged_in.connect(_on_itch_logged_in)
+	settings_manager.setting_changed.connect(_on_settings_manager_setting_changed)
 	itch.install_progressed.connect(_on_itch_install_progressed)
 	itch.install_failed.connect(_on_itch_install_failed)
 	_add_helper_nodes()
@@ -58,7 +67,6 @@ func _add_helper_nodes() -> void:
 	launch_failure_watcher.library_id = library_id
 	add_child(launch_failure_watcher)
 	# OpenGamepadUI has no update button of its own.
-	var update_button := LaunchMenuUpdateButton.new()
 	update_button.library = self
 	update_button.update_check_requested.connect(_on_update_button_update_check_requested)
 	add_child(update_button)
@@ -156,7 +164,7 @@ func uninstall(item: LibraryLaunchItem) -> void:
 	_emit_when_install_manager_waits(uninstall_completed, item, success)
 	if success:
 		_refresh_library_menu(item)
-		_focus_launch_button()
+		update_button.focus_launch_button()
 
 
 ## butlerd has no move call, so this uninstalls and installs into the new
@@ -191,11 +199,13 @@ func _on_itch_logged_in(status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -
 		return
 	logger.info("Logged in. Refreshing the itch.io library.")
 	update_tracker.check_all()
-	for item in await _load_library(Cache.FLAGS.SAVE):
-		if not library_manager.has_app(item.name):
-			logger.info("'" + item.name + "' isn't in the library yet. Reloading it.")
-			library_manager.reload_library()
-			return
+	_reload_from_itch()
+
+
+func _on_settings_manager_setting_changed(section: String, key: String, _value: Variant) -> void:
+	if section == SettingsKeys.SECTION and key in LIBRARY_CONTENT_SETTINGS:
+		logger.info("The '" + key + "' setting changed. Refreshing the itch.io library.")
+		_reload_from_itch()
 
 
 func _on_itch_install_progressed(progress: float) -> void:
@@ -249,17 +259,43 @@ func _save_items_to_cache(items: Array[LibraryLaunchItem]) -> void:
 		logger.warn("Unable to save the itch.io games cache")
 
 
+func _reload_from_itch() -> void:
+	if not itch.is_logged_in:
+		return
+	if _reload_running:
+		_reload_requested_again = true
+		return
+	_reload_running = true
+	await _sync_library_with_itch()
+	_reload_running = false
+	if _reload_requested_again:
+		_reload_requested_again = false
+		_reload_from_itch()
+
+
+## Fetches the library from itch.io again, and makes OpenGamepadUI's library
+## match it: games that no longer belong are removed, new ones added.
+func _sync_library_with_itch() -> void:
+	var game_names := {}
+	for item in await _load_library(Cache.FLAGS.SAVE):
+		game_names[item.name] = true
+	for library_item in library_manager.get_library_items():
+		if library_item.get_launch_item(library_id) != null and not game_names.has(library_item.name):
+			library_manager.remove_library_launch_item(library_id, library_item.name)
+	library_manager.load_library(library_id)
+
+
 ## Cached install state can be stale: butlerd may have installed, moved or
 ## lost a game since. butlerd's list of installed games has the last word.
 func _reconcile_cached_items(cached_items: Array) -> Array[LibraryLaunchItem]:
-	var caves: Variant = await _get_caves_once_butlerd_answers()
+	var caves: Variant = await _get_caves_once_butlerd_answers(_cache_has_installed_games(cached_items))
 	var caves_by_game_id := _caves_by_game_id(caves if caves != null else [])
 	var items: Array[LibraryLaunchItem] = []
 	for cached_item in cached_items:
 		var item := LibraryLaunchItem.from_dict(cached_item)
 		var cave: Dictionary = caves_by_game_id.get(int(_game_of(item).get("id", 0)), {})
 		if _cave_has_files(cave):
-			_mark_installed(item, cave)
+			await _mark_installed(item, cave)
 		elif caves != null and item.installed:
 			logger.info("'" + item.name + "' is no longer installed.")
 			_mark_not_installed(item)
@@ -271,11 +307,20 @@ func _reconcile_cached_items(cached_items: Array) -> Array[LibraryLaunchItem]:
 	return items
 
 
-## Returns null when butlerd still hasn't answered after the last attempt.
-func _get_caves_once_butlerd_answers() -> Variant:
+func _cache_has_installed_games(cached_items: Array) -> bool:
+	for cached_item in cached_items:
+		if cached_item.get("installed", false):
+			return true
+	return false
+
+
+## Waiting only helps while butler is starting, and only matters when the
+## cache has installed games that could wrongly show as uninstalled. Returns
+## null when butlerd didn't answer.
+func _get_caves_once_butlerd_answers(wait_for_butlerd: bool) -> Variant:
 	var caves: Variant = await itch.get_caves()
 	var attempts := 0
-	while caves == null and attempts < CAVES_RETRY_ATTEMPTS:
+	while caves == null and wait_for_butlerd and itch.client_started and attempts < CAVES_RETRY_ATTEMPTS:
 		await get_tree().create_timer(CAVES_RETRY_INTERVAL_SEC).timeout
 		caves = await itch.get_caves()
 		attempts += 1
@@ -296,7 +341,7 @@ func _fetch_library_items() -> Array[LibraryLaunchItem]:
 		if added_game_ids.has(game_id) or not _is_listable(game, caves_by_game_id.get(game_id, {})):
 			continue
 		added_game_ids[game_id] = true
-		items.append(_build_launch_item(game, caves_by_game_id.get(game_id, {})))
+		items.append(await _build_launch_item(game, caves_by_game_id.get(game_id, {})))
 	return items
 
 
@@ -312,9 +357,8 @@ func _owned_games() -> Array:
 func _visible_collection_games() -> Array:
 	var hidden_collections: Dictionary = settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.HIDDEN_COLLECTIONS, {})
 	var games := []
-	for collection_group in await itch.get_collection_groups():
-		if not hidden_collections.has(str(collection_group.get("id", 0))):
-			games.append_array(collection_group.get("games", []))
+	for collection_group in await itch.get_collection_groups(hidden_collections):
+		games.append_array(collection_group.get("games", []))
 	return games
 
 
@@ -355,7 +399,7 @@ func _build_launch_item(game: Dictionary, cave: Dictionary) -> LibraryLaunchItem
 	item.categories = ["Game"]
 	item.metadata = {"game": game}
 	if _cave_has_files(cave):
-		_mark_installed(item, cave)
+		await _mark_installed(item, cave)
 	return item
 
 
@@ -387,7 +431,7 @@ func _mark_installed(item: LibraryLaunchItem, cave: Dictionary) -> void:
 		logger.info("'" + item.name + "' is now installed in " + install_folder)
 	item.installed = true
 	item.provider_app_id = cave.get("id", "")
-	launch_resolver.apply_to_item(item, install_folder)
+	await launch_resolver.apply_to_item(item, cave)
 
 
 func _mark_not_installed(item: LibraryLaunchItem) -> void:
@@ -407,7 +451,7 @@ func _point_item_at_installed_game(item: LibraryLaunchItem) -> void:
 		caves = []
 	for cave in caves:
 		if int(cave.get("game", {}).get("id", 0)) == game_id and _cave_has_files(cave):
-			_mark_installed(item, cave)
+			await _mark_installed(item, cave)
 			logger.info("'" + item.name + "' will launch: " + item.command)
 			return
 	logger.warn("Could not find the installed files of '" + item.name + "'")
@@ -439,19 +483,6 @@ func _refresh_library_menu(item: LibraryLaunchItem) -> void:
 		library_item.launch_items.push_back(item)
 	library_manager.library_item_added.emit(library_item)
 
-
-## OpenGamepadUI hides the Uninstall button once the game is uninstalled, and
-## Godot drops focus entirely when the focused control hides, leaving the
-## D-pad dead. Focus goes back to the Play/Install button instead. Two frames
-## let the launch menu hide the button first.
-func _focus_launch_button() -> void:
-	await get_tree().process_frame
-	await get_tree().process_frame
-	for launch_button in get_tree().root.find_children(LAUNCH_BUTTON_NODE_NAME, "", true, false):
-		if launch_button is Control and launch_button.is_visible_in_tree():
-			launch_button.grab_focus()
-			return
-	logger.warn("No visible launch button to focus after uninstalling.")
 
 #endregion
 

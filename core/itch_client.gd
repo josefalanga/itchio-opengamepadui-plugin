@@ -52,6 +52,7 @@ enum LOGIN_STATUS {
 	UNSUPPORTED_CHALLENGE,
 }
 
+# Signals are emitted deferred, because most are raised on the butlerd thread.
 signal rpc_response(id: int, result: Variant, error: Variant)
 signal rpc_notification(method: String, params: Variant)
 signal bootstrap_finished
@@ -89,16 +90,16 @@ func _ready() -> void:
 func bootstrap() -> void:
 	var butler_bin := await _butler_installer.ensure_butler()
 	if butler_bin == "":
-		bootstrap_finished.emit()
+		bootstrap_finished.emit.call_deferred()
 		return
 	proc = InteractiveProcess.new(butler_bin, _butlerd_arguments())
 	if proc.start() != OK:
 		logger.error("Unable to spawn butlerd")
-		bootstrap_finished.emit()
+		bootstrap_finished.emit.call_deferred()
 		return
 	client_started = true
 	state = STATE.WAITING_HANDSHAKE
-	bootstrap_finished.emit()
+	bootstrap_finished.emit.call_deferred()
 
 
 func _butlerd_arguments() -> Array:
@@ -404,17 +405,20 @@ func _get_collections() -> Array:
 	return result.get("items", [])
 
 
-## Every collection as {"id", "title", "games"}. Collection games aren't
-## necessarily owned: users also collect free games.
-func get_collection_groups() -> Array:
-	return await _run_on_thread(_get_collection_groups)
+## Every collection except the hidden ones, as {"id", "title", "games"}.
+## Collection games aren't necessarily owned: users also collect free games.
+## `hidden_collection_ids` holds collection ids as strings.
+func get_collection_groups(hidden_collection_ids: Dictionary = {}) -> Array:
+	return await _run_on_thread(_get_collection_groups.bind(hidden_collection_ids))
 
 
-func _get_collection_groups() -> Array:
+func _get_collection_groups(hidden_collection_ids: Dictionary) -> Array:
 	var groups := []
 	var collections := await _get_collections()
 	for collection in collections:
 		var collection_id: int = collection.get("id", 0)
+		if hidden_collection_ids.has(str(collection_id)):
+			continue
 		groups.append({
 			"id": collection_id,
 			"title": collection.get("title", ""),
@@ -533,6 +537,20 @@ func _check_updates(cave_ids: Array) -> Variant:
 	logger.info("CheckUpdate found " + str(updates.size()) + " update(s) for " + (str(cave_ids) if not cave_ids.is_empty() else "all games"))
 	return updates
 
+
+## The files butlerd can launch for an installed game, best first. Returns null
+## when butlerd couldn't answer.
+func get_launch_targets(cave_id: String) -> Variant:
+	return await _run_on_thread(_get_launch_targets.bind(cave_id))
+
+
+func _get_launch_targets(cave_id: String) -> Variant:
+	var result := await _rpc_call("Launch.GetTargets", {"caveId": cave_id})
+	if result.has("error"):
+		logger.warn("Launch.GetTargets failed for cave " + cave_id + ": " + _rpc_error_message(result))
+		return null
+	return result.get("targets", [])
+
 #endregion
 
 
@@ -551,18 +569,20 @@ func _install(game: Dictionary, options: Dictionary) -> bool:
 	if upload.is_empty():
 		_report_install_failure(game, "No compatible upload found for this game.")
 		return false
-	var queue_params := {"game": game, "upload": upload, "queueDownload": true}
-	if upload.get("build") is Dictionary:
-		queue_params["build"] = upload["build"]
-	var installed_cave := await _find_installed_cave(game_id)
-	if installed_cave.is_empty():
-		queue_params["reason"] = "install"
-		queue_params["installLocationId"] = await _install_location_from(options)
-	else:
-		# butlerd refuses to install an upload that's already installed, so
-		# install over the existing copy instead.
-		queue_params["reason"] = "reinstall"
-		queue_params["caveId"] = installed_cave.get("id", "")
+	var installed_cave: Variant = await _find_installed_cave(game_id)
+	if installed_cave == null:
+		_report_install_failure(game, "Couldn't check whether this game is already installed. Try again.")
+		return false
+	if not installed_cave.is_empty():
+		logger.info("Game " + str(game_id) + " is already installed in cave " + str(installed_cave.get("id", "")))
+		return true
+	var queue_params := {
+		"game": game,
+		"upload": upload,
+		"reason": "install",
+		"installLocationId": await _install_location_from(options),
+		"queueDownload": true,
+	}
 	return await _queue_and_perform_install(game, queue_params)
 
 
@@ -641,11 +661,15 @@ func _install_location_from(options: Dictionary) -> String:
 	return await _default_install_location()
 
 
-## The game's installed cave, or {} when it isn't installed. Caves whose
-## folder is gone (OpenGamepadUI wiped it with the plugin directory) are
-## uninstalled on the way, since butlerd would refuse a new install over them.
-func _find_installed_cave(game_id: int) -> Dictionary:
+## The game's installed cave, {} when it isn't installed, or null when
+## butlerd couldn't answer. Caves whose folder is gone (OpenGamepadUI wiped it
+## with the plugin directory) are uninstalled on the way, since butlerd would
+## refuse a new install over them.
+func _find_installed_cave(game_id: int) -> Variant:
 	var result := await _rpc_call("Fetch.Caves", {"filters": {"gameId": game_id}})
+	if result.has("error"):
+		logger.warn("Fetch.Caves failed for game " + str(game_id) + ": " + _rpc_error_message(result))
+		return null
 	var installed_cave := {}
 	for cave in result.get("items", []):
 		var install_folder: String = cave.get("installInfo", {}).get("installFolder", "")
@@ -666,9 +690,14 @@ func _queue_and_perform_install(game: Dictionary, queue_params: Dictionary) -> b
 	if queue_result.has("error"):
 		_report_install_failure(game, _rpc_error_message(queue_result))
 		return false
-	rpc_notification.connect(_on_rpc_notification)
+	# One handler per install, so an install finishing first doesn't
+	# disconnect another one's progress.
+	var forward_progress := func(method: String, params: Variant) -> void:
+		if method == PROGRESS_NOTIFICATION and params is Dictionary:
+			install_progressed.emit.call_deferred(float(params.get("progress", 0.0)))
+	rpc_notification.connect(forward_progress)
 	var perform_result := await _perform_install(queue_result.get("id", ""), queue_result.get("stagingFolder", ""))
-	rpc_notification.disconnect(_on_rpc_notification)
+	rpc_notification.disconnect(forward_progress)
 	if perform_result.has("error"):
 		_report_install_failure(game, _rpc_error_message(perform_result))
 		return false
@@ -685,11 +714,6 @@ func _perform_install(task_id: String, staging_folder: String) -> Dictionary:
 		DownloadStaging.clear_download_state(staging_folder, logger)
 		result = await _rpc_call("Install.Perform", perform_params)
 	return result
-
-
-func _on_rpc_notification(method: String, params: Variant) -> void:
-	if method == PROGRESS_NOTIFICATION and params is Dictionary:
-		install_progressed.emit(float(params.get("progress", 0.0)))
 
 
 func _report_install_failure(game: Dictionary, message: String) -> void:

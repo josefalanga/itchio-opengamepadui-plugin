@@ -24,16 +24,16 @@ static func butler_dir_path() -> String:
 func ensure_butler() -> String:
 	_migrate_legacy_butler()
 	var butler_bin := "/".join([butler_dir_path(), "butler"])
+	var latest_version := await _fetch_latest_butler_version()
 	if not FileAccess.file_exists(butler_bin):
 		logger.info("The butler binary wasn't found. Installing it.")
-		if not await _install_latest_butler():
+		if latest_version == "" or not await _install_butler(latest_version):
 			logger.error("Unable to install butler")
 			return ""
-		logger.info("Installed butler")
 		return butler_bin
-	if await _butler_is_outdated(butler_bin):
+	if _butler_is_outdated(butler_bin, latest_version):
 		# Not fatal: the installed butler still works, it's just behind.
-		if not await _install_latest_butler():
+		if not await _install_butler(latest_version):
 			logger.warn("Unable to update butler, keeping the installed one.")
 	return butler_bin
 
@@ -87,8 +87,7 @@ func _installed_butler_version(butler_bin: String) -> String:
 
 ## An unknown version (broth unreachable, binary not runnable) counts as up
 ## to date: a working butler is never replaced on a guess.
-func _butler_is_outdated(butler_bin: String) -> bool:
-	var latest_version := await _fetch_latest_butler_version()
+func _butler_is_outdated(butler_bin: String, latest_version: String) -> bool:
 	var installed_version := _installed_butler_version(butler_bin)
 	if latest_version == "" or installed_version == "" or installed_version == latest_version:
 		return false
@@ -96,10 +95,7 @@ func _butler_is_outdated(butler_bin: String) -> bool:
 	return true
 
 
-func _install_latest_butler() -> bool:
-	var version := await _fetch_latest_butler_version()
-	if version == "":
-		return false
+func _install_butler(version: String) -> bool:
 	var archive_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), version, "archive", "default"])
 	var archive := await _download(archive_url)
 	if archive.is_empty():
@@ -111,10 +107,12 @@ func _install_latest_butler() -> bool:
 	file.store_buffer(archive)
 	file.close()
 	var unzip_exit_code := OS.execute("unzip", ["-o", archive_path, "-d", target_dir])
+	# A leftover archive is harmless: the next update writes over it.
 	DirAccess.remove_absolute(archive_path)
 	if unzip_exit_code != OK:
 		logger.error("Unable to extract butler " + version + " (unzip exit code " + str(unzip_exit_code) + ")")
 		return false
+	# unzip keeps the archive's permissions. This is in case they were lost.
 	OS.execute("chmod", ["+x", "/".join([target_dir, "butler"])])
 	logger.info("Installed butler " + version)
 	return true

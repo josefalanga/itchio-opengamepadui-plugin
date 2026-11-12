@@ -28,8 +28,12 @@ func _ready() -> void:
 	var check_timer := Timer.new()
 	check_timer.wait_time = CHECK_INTERVAL_SEC
 	check_timer.autostart = true
-	check_timer.timeout.connect(check_all)
+	check_timer.timeout.connect(_on_check_timer_timeout)
 	add_child(check_timer)
+
+
+func _on_check_timer_timeout() -> void:
+	check_all()
 
 
 func has_update(cave_id: String) -> bool:
@@ -53,6 +57,7 @@ func check_all() -> void:
 	_full_check_running = true
 	var change_counts_at_start := _change_count_by_cave_id.duplicate()
 	var updates: Variant = await itch.check_updates()
+	var cave_ids_with_builds := await _cave_ids_with_builds()
 	_full_check_running = false
 	if updates == null:
 		logger.warn("Update check failed. Keeping the updates found earlier.")
@@ -61,7 +66,7 @@ func check_all() -> void:
 	for game_update in updates:
 		var cave_id: String = game_update.get("caveId", "")
 		if not _changed_since(cave_id, change_counts_at_start):
-			_add_installable_choice(update_choices, game_update)
+			_add_installable_choice(update_choices, game_update, cave_ids_with_builds)
 	for cave_id in _update_choices_by_cave_id:
 		if _changed_since(cave_id, change_counts_at_start):
 			update_choices[cave_id] = _update_choices_by_cave_id[cave_id]
@@ -74,6 +79,7 @@ func check_one(cave_id: String) -> void:
 		return
 	var change_count_at_start := _change_count(cave_id)
 	var updates: Variant = await itch.check_updates([cave_id])
+	var cave_ids_with_builds := await _cave_ids_with_builds()
 	if updates == null:
 		logger.warn("Update check for cave " + cave_id + " failed. Keeping what was known.")
 		return
@@ -83,25 +89,42 @@ func check_one(cave_id: String) -> void:
 	_update_choices_by_cave_id.erase(cave_id)
 	for game_update in updates:
 		if game_update.get("caveId", "") == cave_id:
-			_add_installable_choice(_update_choices_by_cave_id, game_update)
+			_add_installable_choice(_update_choices_by_cave_id, game_update, cave_ids_with_builds)
 	if not has_update(cave_id):
 		logger.info("No update available for cave " + cave_id)
 
 
-func _add_installable_choice(update_choices: Dictionary, game_update: Dictionary) -> void:
+func _add_installable_choice(update_choices: Dictionary, game_update: Dictionary, cave_ids_with_builds: Dictionary) -> void:
 	var title: String = game_update.get("game", {}).get("title", ItchClient.UNKNOWN_GAME_TITLE)
 	var best_choice := _best_choice(game_update)
 	if best_choice.is_empty():
 		return
 	var is_direct: bool = game_update.get("direct", false)
 	var upload_id := str(best_choice.get("upload", {}).get("id", ""))
+	var build: Variant = best_choice.get("build", null)
 	if not is_direct and float(best_choice.get("confidence", 0.0)) < SAME_UPLOAD_CONFIDENCE:
 		logger.info("Ignoring a possible update for '" + title + "': upload " + upload_id + " may not replace the installed one.")
 		return
-	var build: Variant = best_choice.get("build", null)
+	# butlerd can only update a game installed from a build to another build.
+	if build == null and cave_ids_with_builds.has(game_update.get("caveId", "")):
+		logger.info("Ignoring an update for '" + title + "': upload " + upload_id + " has no build, so it needs a reinstall.")
+		return
 	var build_id := str(build.get("id", "")) if build is Dictionary else "none"
 	logger.info("Update available for '" + title + "' (direct: " + str(is_direct) + "): upload " + upload_id + ", build " + build_id)
 	update_choices[game_update.get("caveId", "")] = best_choice
+
+
+## Cave id -> true for installed games that came from a butler build. An
+## empty result when butlerd can't answer only means fewer updates get skipped.
+func _cave_ids_with_builds() -> Dictionary:
+	var cave_ids_with_builds := {}
+	var caves: Variant = await itch.get_caves()
+	if not caves is Array:
+		return cave_ids_with_builds
+	for cave in caves:
+		if cave.get("build") is Dictionary:
+			cave_ids_with_builds[cave.get("id", "")] = true
+	return cave_ids_with_builds
 
 
 ## butlerd sorts the choices by confidence, best first.
