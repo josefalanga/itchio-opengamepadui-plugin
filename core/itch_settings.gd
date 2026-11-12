@@ -1,206 +1,169 @@
 extends MarginContainer
 
-## itch.io plugin settings screen
-##
-## Uses OpenGamepadUI's themed widget set (StatusPanel, ComponentTextInput,
-## Toggle, CardButton, Dropdown) for consistent look with the rest of the
-## settings UI.
+## itch.io plugin settings: login, library filters and visible collections.
 
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
+const SettingsKeys := preload("res://plugins/itch/core/settings_keys.gd")
+const TOGGLE_SCENE := preload("res://core/ui/components/toggle.tscn")
+const ITCH_ICON := preload("res://plugins/itch/assets/itch.svg")
+
 var settings_manager := load("res://core/global/settings_manager.tres") as SettingsManager
 var notification_manager := load("res://core/global/notification_manager.tres") as NotificationManager
-const icon := preload("res://plugins/itch/assets/itch.svg")
-
-@onready var status := $%Status as StatusPanel
-@onready var connected_status := $%ConnectedStatus as StatusPanel
-@onready var logged_in_status := $%LoggedInStatus as StatusPanel
-@onready var login_method := $%LoginMethod as Dropdown
-@onready var api_key_box := $%ApiKeyInput as ComponentTextInput
-@onready var username_box := $%UsernameInput as ComponentTextInput
-@onready var password_box := $%PasswordInput as ComponentTextInput
-@onready var save_button := $%SaveButton as CardButton
-@onready var logout_button := $%LogoutButton as CardButton
-@onready var filter_check := $%FilterUnsupported as Toggle
-@onready var show_purchases_check := $%ShowPurchases as Toggle
-@onready var collections_container: VBoxContainer = $%CollectionsContainer
+var library_manager := load("res://core/global/library_manager.tres") as LibraryManager
 
 @onready var itch: ItchClient = get_tree().get_first_node_in_group("itch_client")
-
-var _collection_checks: Dictionary = {}
+@onready var butler_status := $%Status as StatusPanel
+@onready var connected_status := $%ConnectedStatus as StatusPanel
+@onready var logged_in_status := $%LoggedInStatus as StatusPanel
+@onready var login_method_dropdown := $%LoginMethod as Dropdown
+@onready var api_key_input := $%ApiKeyInput as ComponentTextInput
+@onready var username_input := $%UsernameInput as ComponentTextInput
+@onready var password_input := $%PasswordInput as ComponentTextInput
+@onready var save_button := $%SaveButton as CardButton
+@onready var logout_button := $%LogoutButton as CardButton
+@onready var filter_unsupported_toggle := $%FilterUnsupported as Toggle
+@onready var show_purchases_toggle := $%ShowPurchases as Toggle
+@onready var collections_container := $%CollectionsContainer as VBoxContainer
 
 
 func _ready() -> void:
-	# Configure status indicators
-	status.status = status.STATUS.CANCELLED
-	status.color = "red"
-	var set_running := func():
-		if not itch.client_started:
-			return
-		status.status = status.STATUS.ACTIVE
-		status.color = "green"
-	if itch.client_started:
-		set_running.call()
-	itch.bootstrap_finished.connect(set_running)
-
-	# Configure connected status
-	connected_status.status = connected_status.STATUS.ACTIVE
-	if itch.state != itch.STATE.BOOT:
-		connected_status.color = "green"
-	itch.client_ready.connect(func():
-		connected_status.color = "green"
-	)
-
-	# Configure login status
-	var update_login_status := func(login_status: ItchClient.LOGIN_STATUS):
-		if login_status != ItchClient.LOGIN_STATUS.OK:
-			logged_in_status.status = logged_in_status.STATUS.ACTIVE
-			logged_in_status.color = "gray"
-			return
-		logged_in_status.status = logged_in_status.STATUS.CLOSED
-		logged_in_status.color = "green"
-	itch.logged_in.connect(update_login_status)
-	itch.logged_in.connect(_on_login)
-
-	# Configure login method dropdown
-	login_method.add_item("API Key", 0)
-	login_method.add_item("Username & Password", 1)
-	login_method.selected = 0
-
-	# Load saved settings
-	var api_key := settings_manager.get_value("plugin.itch", "api_key", "") as String
-	api_key_box.text = api_key
-	api_key_box.secret = true
-
-	var saved_method: int = settings_manager.get_value("plugin.itch", "login_method", 0) as int
-	login_method.select(saved_method)
-	_on_login_method_changed(saved_method)
-
-	var username := settings_manager.get_value("plugin.itch", "username", "") as String
-	username_box.text = username
-
-	filter_check.button_pressed = settings_manager.get_value("plugin.itch", "filter_unsupported", true) as bool
-	show_purchases_check.button_pressed = settings_manager.get_value("plugin.itch", "show_purchases", true) as bool
-
-	# Connect signals
-	save_button.pressed.connect(_on_save_button)
-	logout_button.pressed.connect(_on_logout_button)
-	login_method.item_selected.connect(_on_login_method_changed)
-	filter_check.toggled.connect(_on_filter_toggled)
-	show_purchases_check.toggled.connect(_on_show_purchases_toggled)
-
-	# Build collection checkboxes once we're logged in.
-	itch.logged_in.connect(_populate_collections.bind(), CONNECT_ONE_SHOT)
+	_show_butler_status()
+	_show_connected_status()
+	_show_logged_in_status(ItchClient.LOGIN_STATUS.OK if itch.is_logged_in else ItchClient.LOGIN_STATUS.INVALID_CREDENTIALS)
+	_load_saved_settings()
+	itch.bootstrap_finished.connect(_show_butler_status)
+	itch.client_ready.connect(_show_connected_status)
+	itch.logged_in.connect(_on_itch_logged_in)
+	itch.logged_out.connect(_on_itch_logged_out)
+	save_button.pressed.connect(_on_save_button_pressed)
+	logout_button.pressed.connect(_on_logout_button_pressed)
+	login_method_dropdown.item_selected.connect(_on_login_method_dropdown_item_selected)
+	filter_unsupported_toggle.toggled.connect(_on_filter_unsupported_toggle_toggled)
+	show_purchases_toggle.toggled.connect(_on_show_purchases_toggle_toggled)
+	if itch.is_logged_in:
+		_build_collection_toggles()
 
 
-func _on_login(login_status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -> void:
-	var notify := Notification.new("")
-	notify.icon = icon
+func _load_saved_settings() -> void:
+	login_method_dropdown.add_item("API Key", SettingsKeys.LOGIN_METHODS.API_KEY)
+	login_method_dropdown.add_item("Username & Password", SettingsKeys.LOGIN_METHODS.PASSWORD)
+	var login_method: int = _get_setting(SettingsKeys.LOGIN_METHOD, SettingsKeys.LOGIN_METHODS.API_KEY)
+	login_method_dropdown.select(login_method)
+	_show_inputs_for_login_method(login_method)
+	api_key_input.secret = true
+	api_key_input.text = _get_setting(SettingsKeys.API_KEY, "")
+	username_input.text = _get_setting(SettingsKeys.USERNAME, "")
+	filter_unsupported_toggle.button_pressed = _get_setting(SettingsKeys.FILTER_UNSUPPORTED, true)
+	show_purchases_toggle.button_pressed = _get_setting(SettingsKeys.SHOW_PURCHASES, true)
+
+
+func _show_butler_status() -> void:
+	butler_status.status = StatusPanel.STATUS.ACTIVE if itch.client_started else StatusPanel.STATUS.CANCELLED
+	butler_status.color = "green" if itch.client_started else "red"
+
+
+func _show_connected_status() -> void:
+	connected_status.status = StatusPanel.STATUS.ACTIVE
+	connected_status.color = "green" if itch.state == ItchClient.STATE.CONNECTED else "gray"
+
+
+func _show_logged_in_status(login_status: ItchClient.LOGIN_STATUS) -> void:
+	var is_logged_in := login_status == ItchClient.LOGIN_STATUS.OK
+	logged_in_status.status = StatusPanel.STATUS.CLOSED if is_logged_in else StatusPanel.STATUS.ACTIVE
+	logged_in_status.color = "green" if is_logged_in else "gray"
+
+
+func _show_inputs_for_login_method(login_method: int) -> void:
+	var uses_api_key := login_method == SettingsKeys.LOGIN_METHODS.API_KEY
+	api_key_input.visible = uses_api_key
+	username_input.visible = not uses_api_key
+	password_input.visible = not uses_api_key
+
+
+func _on_itch_logged_in(login_status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -> void:
+	_show_logged_in_status(login_status)
 	if login_status == ItchClient.LOGIN_STATUS.OK:
-		notify.text = "Successfully logged in to itch.io"
-	else:
-		notify.text = "itch.io login failed. Double check your credentials."
-	notification_manager.show(notify)
+		_build_collection_toggles()
 
 
-func _on_login_method_changed(idx: int) -> void:
-	# API key mode: show API key input, hide user/pass.
-	# Password mode: show user/pass, hide API key.
-	var is_api := idx == 0
-	api_key_box.visible = is_api
-	username_box.visible = not is_api
-	password_box.visible = not is_api
+func _on_itch_logged_out() -> void:
+	_show_logged_in_status(ItchClient.LOGIN_STATUS.INVALID_CREDENTIALS)
+	_remove_collection_toggles()
 
 
-func _on_save_button() -> void:
-	var method: int = login_method.selected
-	settings_manager.set_value("plugin.itch", "login_method", method)
-
-	if method == 0:
-		# API key login
-		settings_manager.set_value("plugin.itch", "username", "")
-		var api_key: String = api_key_box.text.strip_edges()
-		settings_manager.set_value("plugin.itch", "api_key", api_key)
-		if api_key == "":
-			return
-		itch.login_with_api_key(api_key)
-	else:
-		# Username/password login
-		var uname: String = username_box.text.strip_edges()
-		var password: String = password_box.text
-		settings_manager.set_value("plugin.itch", "username", uname)
-		if uname == "" or password == "":
-			return
-		itch.login_with_password(uname, password)
+func _on_login_method_dropdown_item_selected(login_method: int) -> void:
+	_show_inputs_for_login_method(login_method)
 
 
-func _on_logout_button() -> void:
-	var method: int = login_method.selected
+func _on_save_button_pressed() -> void:
+	var login_method: int = login_method_dropdown.selected
+	_set_setting(SettingsKeys.LOGIN_METHOD, login_method)
+	if login_method == SettingsKeys.LOGIN_METHODS.API_KEY:
+		var api_key := api_key_input.text.strip_edges()
+		_set_setting(SettingsKeys.USERNAME, "")
+		_set_setting(SettingsKeys.API_KEY, api_key)
+		if api_key != "":
+			itch.login_with_api_key(api_key)
+		return
+	var username := username_input.text.strip_edges()
+	_set_setting(SettingsKeys.USERNAME, username)
+	# The password is never saved: butlerd keeps the session instead.
+	if username != "" and password_input.text != "":
+		itch.login_with_password(username, password_input.text)
 
-	# Clear saved credentials
-	if method == 0:
-		settings_manager.set_value("plugin.itch", "api_key", "")
-		api_key_box.text = ""
-	else:
-		settings_manager.set_value("plugin.itch", "username", "")
-		username_box.text = ""
-		password_box.text = ""
 
-	# Logout from butlerd
+func _on_logout_button_pressed() -> void:
+	_set_setting(SettingsKeys.API_KEY, "")
+	_set_setting(SettingsKeys.USERNAME, "")
+	api_key_input.text = ""
+	username_input.text = ""
+	password_input.text = ""
 	itch.logout()
-
-	var notify := Notification.new("Logged out of itch.io")
-	notify.icon = icon
-	notification_manager.show(notify)
-
-
-## Fetches the user's collections and builds a checkbox for each one.
-func _populate_collections(_status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -> void:
-	if not itch.is_logged_in:
-		return
-	var profile_id: int = itch.profile.get("user", {}).get("id", itch.profile.get("id", 0))
-	var res := await itch._rpc_call("Fetch.ProfileCollections", {"profileId": profile_id})
-	if "error" in res:
-		return
-	var collections: Array = res.get("items", [])
-
-	# Load saved visibility state.
-	var hidden: Dictionary = settings_manager.get_value("plugin.itch", "hidden_collections", {}) as Dictionary
-
-	# Clear old checkboxes.
-	for child in collections_container.get_children():
-		child.queue_free()
-	_collection_checks.clear()
-
-	for c in collections:
-		var collection: Dictionary = c
-		var col_name: String = collection.get("title", "Collection " + str(collection.get("id", "")))
-		var col_id: String = str(collection.get("id", 0))
-		var check := CheckBox.new()
-		check.text = col_name
-		check.button_pressed = not hidden.has(col_id)
-		check.toggled.connect(_on_collection_toggled.bind(col_id))
-		collections_container.add_child(check)
-		_collection_checks[col_id] = check
+	var logout_notification := Notification.new("Logged out of itch.io")
+	logout_notification.icon = ITCH_ICON
+	notification_manager.show(logout_notification)
 
 
-func _on_collection_toggled(pressed: bool, col_id: String) -> void:
-	var hidden: Dictionary = settings_manager.get_value("plugin.itch", "hidden_collections", {}) as Dictionary
+## The setting is read on every library load, so reloading applies it.
+func _on_filter_unsupported_toggle_toggled(pressed: bool) -> void:
+	_set_setting(SettingsKeys.FILTER_UNSUPPORTED, pressed)
+	library_manager.load_library("itch")
+
+
+func _on_show_purchases_toggle_toggled(pressed: bool) -> void:
+	_set_setting(SettingsKeys.SHOW_PURCHASES, pressed)
+
+
+func _build_collection_toggles() -> void:
+	var collections := await itch.get_collections()
+	var hidden_collections: Dictionary = _get_setting(SettingsKeys.HIDDEN_COLLECTIONS, {})
+	_remove_collection_toggles()
+	for collection in collections:
+		var collection_id := str(collection.get("id", 0))
+		var collection_toggle: Toggle = TOGGLE_SCENE.instantiate()
+		collection_toggle.text = collection.get("title", "Collection " + collection_id)
+		collection_toggle.button_pressed = not hidden_collections.has(collection_id)
+		collection_toggle.toggled.connect(_on_collection_toggle_toggled.bind(collection_id))
+		collections_container.add_child(collection_toggle)
+
+
+func _remove_collection_toggles() -> void:
+	for collection_toggle in collections_container.get_children():
+		collection_toggle.queue_free()
+
+
+func _on_collection_toggle_toggled(pressed: bool, collection_id: String) -> void:
+	var hidden_collections: Dictionary = _get_setting(SettingsKeys.HIDDEN_COLLECTIONS, {})
 	if pressed:
-		hidden.erase(col_id)
+		hidden_collections.erase(collection_id)
 	else:
-		hidden[col_id] = true
-	settings_manager.set_value("plugin.itch", "hidden_collections", hidden)
+		hidden_collections[collection_id] = true
+	_set_setting(SettingsKeys.HIDDEN_COLLECTIONS, hidden_collections)
 
 
-func _on_show_purchases_toggled(pressed: bool) -> void:
-	settings_manager.set_value("plugin.itch", "show_purchases", pressed)
+func _get_setting(key: String, default_value: Variant) -> Variant:
+	return settings_manager.get_value(SettingsKeys.SECTION, key, default_value)
 
 
-## Persists the platform filter and reloads the itch.io library so the
-## change applies without restarting. The setting is read back by
-## library_itch.gd on every library load, so toggling just re-filters.
-func _on_filter_toggled(pressed: bool) -> void:
-	settings_manager.set_value("plugin.itch", "filter_unsupported", pressed)
-	var library_manager := load("res://core/global/library_manager.tres") as LibraryManager
-	if library_manager:
-		library_manager.load_library("itch")
+func _set_setting(key: String, value: Variant) -> void:
+	settings_manager.set_value(SettingsKeys.SECTION, key, value)

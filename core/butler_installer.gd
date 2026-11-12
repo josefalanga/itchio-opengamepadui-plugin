@@ -1,0 +1,139 @@
+extends Node
+
+## Downloads and updates the butler binary from itch.io's broth channel, the
+## same channel the official itch.io app updates itself from.
+
+const BROTH_BASE_URL := "https://broth.itch.zone/butler"
+## Kept outside user://plugins/itch because OpenGamepadUI wipes the plugin
+## directory on every plugin update.
+const BUTLER_DIR := "user://butler"
+## Where older plugin builds kept butler, before it moved to BUTLER_DIR.
+const LEGACY_BUTLER_DIR := "user://plugins/itch/assets/butler"
+const BUTLER_FILES: Array[String] = ["butler", "7z.so", "libc7zip.so"]
+const HTTP_OK := 200
+
+var logger := Log.get_logger("ButlerInstaller", Log.LEVEL.INFO)
+
+
+static func butler_dir_path() -> String:
+	return ProjectSettings.globalize_path(BUTLER_DIR)
+
+
+## Returns the path of a usable butler binary, downloading or updating it
+## first when needed. Returns "" when no butler could be installed.
+func ensure_butler() -> String:
+	_migrate_legacy_butler()
+	var butler_bin := "/".join([butler_dir_path(), "butler"])
+	if not FileAccess.file_exists(butler_bin):
+		logger.info("The butler binary wasn't found. Installing it.")
+		if not await _install_latest_butler():
+			logger.error("Unable to install butler")
+			return ""
+		logger.info("Installed butler")
+		return butler_bin
+	if await _butler_is_outdated(butler_bin):
+		# Not fatal: the installed butler still works, it's just behind.
+		if not await _install_latest_butler():
+			logger.warn("Unable to update butler, keeping the installed one.")
+	return butler_bin
+
+
+func _migrate_legacy_butler() -> void:
+	var legacy_dir := ProjectSettings.globalize_path(LEGACY_BUTLER_DIR)
+	var target_dir := butler_dir_path()
+	if not FileAccess.file_exists("/".join([legacy_dir, "butler"])):
+		return
+	if FileAccess.file_exists("/".join([target_dir, "butler"])):
+		return
+	DirAccess.make_dir_recursive_absolute(target_dir)
+	for file_name in BUTLER_FILES:
+		var source := "/".join([legacy_dir, file_name])
+		if FileAccess.file_exists(source):
+			DirAccess.copy_absolute(source, "/".join([target_dir, file_name]))
+	logger.info("Migrated butler from " + legacy_dir + " to " + target_dir)
+
+
+## broth's name for this platform, e.g. "linux-amd64".
+func _broth_platform_name() -> String:
+	var os_name := "linux"
+	if OS.get_name() == "Windows":
+		os_name = "windows"
+	elif OS.get_name() == "macOS":
+		os_name = "darwin"
+	var cpu_name := "amd64"
+	var architecture := Engine.get_architecture_name()
+	if "arm64" in architecture or "aarch64" in architecture:
+		cpu_name = "arm64"
+	return os_name + "-" + cpu_name
+
+
+## The butler version broth currently serves, or "" when broth can't be
+## reached, so callers can tell "unknown" apart from "current".
+func _fetch_latest_butler_version() -> String:
+	var latest_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), "LATEST"])
+	var body := await _download(latest_url)
+	return body.get_string_from_utf8().strip_edges()
+
+
+## Reads "15.30.0" out of `butler version`'s "v15.30.0, built on ...".
+## Returns "" when the binary can't be run.
+func _installed_butler_version(butler_bin: String) -> String:
+	var output := []
+	if OS.execute(butler_bin, ["version"], output) != OK or output.is_empty():
+		return ""
+	var version_text: String = (output[0] as String).strip_edges().get_slice(",", 0)
+	return version_text.trim_prefix("v").strip_edges()
+
+
+## An unknown version (broth unreachable, binary not runnable) counts as up
+## to date: a working butler is never replaced on a guess.
+func _butler_is_outdated(butler_bin: String) -> bool:
+	var latest_version := await _fetch_latest_butler_version()
+	var installed_version := _installed_butler_version(butler_bin)
+	if latest_version == "" or installed_version == "" or installed_version == latest_version:
+		return false
+	logger.info("butler " + installed_version + " is behind " + latest_version + ". Updating it.")
+	return true
+
+
+func _install_latest_butler() -> bool:
+	var version := await _fetch_latest_butler_version()
+	if version == "":
+		return false
+	var archive_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), version, "archive", "default"])
+	var archive := await _download(archive_url)
+	if archive.is_empty():
+		return false
+	var target_dir := butler_dir_path()
+	DirAccess.make_dir_recursive_absolute(target_dir)
+	var archive_path := "/".join([target_dir, "butler-" + version + ".zip"])
+	var file := FileAccess.open(archive_path, FileAccess.WRITE)
+	file.store_buffer(archive)
+	file.close()
+	var unzip_exit_code := OS.execute("unzip", ["-o", archive_path, "-d", target_dir])
+	DirAccess.remove_absolute(archive_path)
+	if unzip_exit_code != OK:
+		logger.error("Unable to extract butler " + version + " (unzip exit code " + str(unzip_exit_code) + ")")
+		return false
+	OS.execute("chmod", ["+x", "/".join([target_dir, "butler"])])
+	logger.info("Installed butler " + version)
+	return true
+
+
+## Returns the response body, or an empty array when the request failed.
+func _download(url: String) -> PackedByteArray:
+	var http := HTTPRequest.new()
+	add_child(http)
+	var body := PackedByteArray()
+	if http.request(url) != OK:
+		logger.error("Unable to request " + url)
+	else:
+		var response: Array = await http.request_completed
+		var result: int = response[0]
+		var response_code: int = response[1]
+		if result == HTTPRequest.RESULT_SUCCESS and response_code == HTTP_OK:
+			body = response[3]
+		else:
+			logger.error("Download of " + url + " failed (result " + str(result) + ", HTTP " + str(response_code) + ")")
+	http.queue_free()
+	return body
