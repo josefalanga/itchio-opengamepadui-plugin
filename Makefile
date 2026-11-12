@@ -1,7 +1,7 @@
 PLUGIN_ID ?= $(shell grep 'plugin\.id' plugin.json | grep -o ':.*' | grep -o '"[^"]\+"' | sed 's/"//g')
 PLUGIN_NAME ?= $(shell grep 'plugin\.name' plugin.json | grep -o ':.*' | grep -o '"[^"]\+"' | sed 's/"//g')
 
-GODOT ?= /usr/bin/godot
+GODOT ?= $(shell command -v godot 2>/dev/null || echo godot)
 OPENGAMEPAD_UI_REPO ?= https://github.com/ShadowBlip/OpenGamepadUI.git
 # The OpenGamepadUI release the plugin is compiled against. Plugins must match
 # the Godot version of the OpenGamepadUI they run in.
@@ -36,8 +36,11 @@ dist: build ## Build and package plugin
 
 .PHONY: build
 build: $(PLUGINS_DIR)/$(PLUGIN_ID) export_preset ## Build the plugin
+	@echo "Importing OpenGamepadUI assets"
+	# Import errors are expected and harmless here: the core GDExtension isn't
+	# built in this checkout, and the export below fails on any real problem.
+	$(GODOT) --headless --path $(OPENGAMEPAD_UI_BASE) --import > /dev/null 2>&1 || true
 	@echo "Exporting plugin package"
-	cd $(OPENGAMEPAD_UI_BASE) && $(MAKE) addons
 	mkdir -p dist
 	touch dist/.gdignore
 	$(GODOT) --headless \
