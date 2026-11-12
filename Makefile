@@ -3,6 +3,9 @@ PLUGIN_NAME ?= $(shell grep 'plugin\.name' plugin.json | grep -o ':.*' | grep -o
 
 GODOT ?= /usr/bin/godot
 OPENGAMEPAD_UI_REPO ?= https://github.com/ShadowBlip/OpenGamepadUI.git
+# The OpenGamepadUI release the plugin is compiled against. Plugins must match
+# the Godot version of the OpenGamepadUI they run in.
+OPENGAMEPAD_UI_TAG ?= v0.40.4
 OPENGAMEPAD_UI_BASE ?= ../OpenGamepadUI
 EXPORT_PRESETS ?= $(OPENGAMEPAD_UI_BASE)/export_presets.cfg
 PLUGINS_DIR := $(OPENGAMEPAD_UI_BASE)/plugins
@@ -51,7 +54,7 @@ install: dist ## Installs the plugin
 	@echo "Installed plugin to $(INSTALL_DIR)"
 
 $(OPENGAMEPAD_UI_BASE):
-	git clone $(OPENGAMEPAD_UI_REPO) $@
+	git clone --branch $(OPENGAMEPAD_UI_TAG) --depth 1 $(OPENGAMEPAD_UI_REPO) $@
 
 $(PLUGINS_DIR)/$(PLUGIN_ID): $(OPENGAMEPAD_UI_BASE)
 	if ! [ -L $(PLUGINS_DIR)/$(PLUGIN_ID) ]; then ln -s $(PWD) $(PLUGINS_DIR)/$(PLUGIN_ID); fi

@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [trunk]
 
+env:
+  GODOT_VERSION: 4.4.1-stable
+
 jobs:
   build:
     runs-on: [docker, ubuntu-24.04]
@@ -16,18 +19,27 @@ jobs:
 
       - name: Install dependencies
         run: |
-          apt-get update
+          apt-get update -qq
           apt-get install -y -qq make git wget
+          # The runner image ships python3. Installing it from apt only when it's
+          # missing avoids the image's outdated package index.
+          command -v python3 || apt-get install -y -qq python3
 
       - name: Install Godot
         run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.4.1-stable/Godot_v4.4.1-stable_linux.x86_64.zip
-          # python3 instead of unzip: the runner's apt index goes stale and the
-          # pinned unzip deb 404s in the security pool.
-          python3 -m zipfile -e Godot_v4.4.1-stable_linux.x86_64.zip godot-dir
+          GODOT_ZIP="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          RELEASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
+          # Downloaded outside the checkout: the plugin export packs every file
+          # under the plugin directory.
+          DOWNLOAD_DIR="$(mktemp -d)"
+          wget -q -P "${DOWNLOAD_DIR}" "${RELEASE_URL}/${GODOT_ZIP}" "${RELEASE_URL}/SHA512-SUMS.txt"
+          (cd "${DOWNLOAD_DIR}" && grep " ${GODOT_ZIP}$" SHA512-SUMS.txt | sha512sum -c -)
+          # python3 instead of unzip, which isn't in the runner image.
+          python3 -m zipfile -e "${DOWNLOAD_DIR}/${GODOT_ZIP}" "${DOWNLOAD_DIR}"
           mkdir -p "$HOME/.local/bin"
-          mv godot-dir/Godot_v4.4.1-stable_linux.x86_64 "$HOME/.local/bin/godot"
+          mv "${DOWNLOAD_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64" "$HOME/.local/bin/godot"
           chmod +x "$HOME/.local/bin/godot"
+          rm -rf "${DOWNLOAD_DIR}"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build
@@ -42,10 +54,10 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
+          PLUGIN_ID=$(python3 -c "import json; print(json.load(open('plugin.json'))['plugin.id'])")
 
-          # Create the release. `curl -sf` hid the reason a tag build could not
-          # publish, which left devices on the previous release with no clue,
-          # so report the status code and the API answer.
+          # Report the status code and the answer when a call fails, or devices
+          # silently stay on the previous release.
           HTTP=$(curl -sS -o /tmp/release.json -w "%{http_code}" -X POST "${API}/releases" \
             -H "Authorization: token ${GITHUB_TOKEN}" \
             -H "Content-Type: application/json" \
@@ -55,11 +67,9 @@ jobs:
             cat /tmp/release.json
             exit 1
           fi
-
           RELEASE_ID=$(python3 -c "import json; print(json.load(open('/tmp/release.json'))['id'])")
 
-          # Upload assets
-          for FILE in dist/itch.zip dist/itch.zip.sha256.txt; do
+          for FILE in "dist/${PLUGIN_ID}.zip" "dist/${PLUGIN_ID}.zip.sha256.txt"; do
             NAME=$(basename "$FILE")
             HTTP=$(curl -sS -o /tmp/asset.json -w "%{http_code}" -X POST \
               "${API}/releases/${RELEASE_ID}/assets?name=${NAME}" \
