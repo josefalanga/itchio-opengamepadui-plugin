@@ -57,11 +57,12 @@ func check_all() -> void:
 	_full_check_running = true
 	var change_counts_at_start := _change_count_by_cave_id.duplicate()
 	var updates: Variant = await itch.check_updates()
-	var cave_ids_with_builds := await _cave_ids_with_builds()
-	_full_check_running = false
 	if updates == null:
+		_full_check_running = false
 		logger.warn("Update check failed. Keeping the updates found earlier.")
 		return
+	var cave_ids_with_builds := await _cave_ids_with_builds()
+	_full_check_running = false
 	var update_choices := {}
 	for game_update in updates:
 		var cave_id: String = game_update.get("caveId", "")
@@ -79,10 +80,10 @@ func check_one(cave_id: String) -> void:
 		return
 	var change_count_at_start := _change_count(cave_id)
 	var updates: Variant = await itch.check_updates([cave_id])
-	var cave_ids_with_builds := await _cave_ids_with_builds()
 	if updates == null:
 		logger.warn("Update check for cave " + cave_id + " failed. Keeping what was known.")
 		return
+	var cave_ids_with_builds := await _cave_ids_with_builds()
 	if _change_count(cave_id) != change_count_at_start:
 		return
 	_mark_changed(cave_id)

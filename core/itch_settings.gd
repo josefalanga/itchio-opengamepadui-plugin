@@ -141,7 +141,10 @@ func _on_show_purchases_toggle_toggled(pressed: bool) -> void:
 
 
 func _build_collection_toggles() -> void:
-	var collections := await itch.get_collections()
+	var collections: Variant = await itch.get_collections()
+	# The client already logged the failure. The toggles shown stay as they are.
+	if collections == null:
+		return
 	var hidden_collections: Dictionary = _get_setting(SettingsKeys.HIDDEN_COLLECTIONS, {})
 	_remove_collection_toggles()
 	for collection in collections:

@@ -17,8 +17,9 @@ const GAME_CLASSIFICATION := "game"
 const BYTES_PER_MB := 1024 * 1024
 const BYTES_PER_KB := 1024.0
 const SIZE_UNITS: Array[String] = ["B", "KB", "MB", "GB", "TB"]
-## The library can load before butlerd answers. Keep asking for the installed
-## games for up to 5 seconds before trusting the cached install state.
+## The library can load before butlerd answers. Once butler started, keep
+## asking for the installed games for up to 5 seconds before trusting the
+## cached install state.
 const CAVES_RETRY_ATTEMPTS := 10
 const CAVES_RETRY_INTERVAL_SEC := 0.5
 ## butlerd's platform names, by OS.get_name().
@@ -39,9 +40,9 @@ var update_button := LaunchMenuUpdateButton.new()
 ## tell which launch item butlerd's progress belongs to.
 var _installing_item: LibraryLaunchItem
 ## Settings are often toggled several times in a row. Changes made while a
-## reload runs are applied by one more reload afterwards.
-var _reload_running := false
-var _reload_requested_again := false
+## sync runs are applied by one more sync afterwards.
+var _sync_running := false
+var _sync_requested_again := false
 
 
 func _ready() -> void:
@@ -75,7 +76,11 @@ func _add_helper_nodes() -> void:
 #region Library contract
 
 func get_library_launch_items() -> Array[LibraryLaunchItem]:
-	return await _load_library(Cache.FLAGS.LOAD | Cache.FLAGS.SAVE)
+	var loaded_items: Array[LibraryLaunchItem] = []
+	var items: Variant = await _load_library(Cache.FLAGS.LOAD | Cache.FLAGS.SAVE)
+	if items != null:
+		loaded_items.assign(items)
+	return loaded_items
 
 
 ## OpenGamepadUI shows its install-location picker whenever this returns
@@ -199,13 +204,13 @@ func _on_itch_logged_in(status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -
 		return
 	logger.info("Logged in. Refreshing the itch.io library.")
 	update_tracker.check_all()
-	_reload_from_itch()
+	_request_library_sync()
 
 
 func _on_settings_manager_setting_changed(section: String, key: String, _value: Variant) -> void:
 	if section == SettingsKeys.SECTION and key in LIBRARY_CONTENT_SETTINGS:
 		logger.info("The '" + key + "' setting changed. Refreshing the itch.io library.")
-		_reload_from_itch()
+		_request_library_sync()
 
 
 func _on_itch_install_progressed(progress: float) -> void:
@@ -225,23 +230,34 @@ func _on_update_button_update_check_requested(item: LibraryLaunchItem) -> void:
 
 #region Library loading
 
-func _load_library(caching_flags: int) -> Array[LibraryLaunchItem]:
-	var items: Array[LibraryLaunchItem] = []
-	var cached_items: Array = []
-	if caching_flags & Cache.FLAGS.LOAD:
-		cached_items = _read_cached_items()
-	if not cached_items.is_empty():
-		logger.info("itch.io games found in cache. Checking their install state.")
-		items = await _reconcile_cached_items(cached_items)
-	elif itch.is_logged_in:
-		logger.info("Fetching the itch.io library.")
-		items = await _fetch_library_items()
-	else:
-		logger.info("Not logged in to itch.io yet.")
-		return items
+## The itch.io games to show on this platform. The cache keeps every game, so
+## the platform filter can change without fetching again. Returns null when
+## there's no library to load: logged out with no cache, or itch.io couldn't
+## be asked.
+func _load_library(caching_flags: int) -> Variant:
+	var items: Variant = await _all_library_items(bool(caching_flags & Cache.FLAGS.LOAD))
+	if items == null:
+		return null
 	if caching_flags & Cache.FLAGS.SAVE:
 		_save_items_to_cache(items)
-	return items
+	return _items_available_on_this_platform(items)
+
+
+## Every game of the itch.io library: from the cache when `use_cache` is set
+## and the cache has games, else from itch.io. Null when neither has them.
+func _all_library_items(use_cache: bool) -> Variant:
+	var cached_items: Array = _read_cached_items() if use_cache else []
+	if not cached_items.is_empty():
+		logger.info("itch.io games found in cache. Checking their install state.")
+		return await _reconcile_cached_items(cached_items)
+	if not itch.is_logged_in:
+		logger.info("Not logged in to itch.io yet.")
+		return null
+	logger.info("Fetching the itch.io library.")
+	var fetched_items: Variant = await _fetch_library_items()
+	if fetched_items == null:
+		logger.warn("Couldn't fetch the itch.io library.")
+	return fetched_items
 
 
 func _read_cached_items() -> Array:
@@ -259,36 +275,57 @@ func _save_items_to_cache(items: Array[LibraryLaunchItem]) -> void:
 		logger.warn("Unable to save the itch.io games cache")
 
 
-func _reload_from_itch() -> void:
-	if not itch.is_logged_in:
-		return
-	if _reload_running:
-		_reload_requested_again = true
-		return
-	_reload_running = true
-	await _sync_library_with_itch()
-	_reload_running = false
-	if _reload_requested_again:
-		_reload_requested_again = false
-		_reload_from_itch()
+func _items_available_on_this_platform(items: Array[LibraryLaunchItem]) -> Array[LibraryLaunchItem]:
+	var available_items: Array[LibraryLaunchItem] = []
+	for item in items:
+		if _available_on_this_platform(_game_of(item), item.installed):
+			available_items.append(item)
+	var hidden_count := items.size() - available_items.size()
+	if hidden_count > 0:
+		logger.info(str(hidden_count) + " itch.io game(s) hidden: not available on this platform.")
+	return available_items
 
 
-## Fetches the library from itch.io again, and makes OpenGamepadUI's library
-## match it: games that no longer belong are removed, new ones added.
-func _sync_library_with_itch() -> void:
+func _request_library_sync() -> void:
+	if _sync_running:
+		_sync_requested_again = true
+		return
+	_sync_running = true
+	await _sync_library_menu()
+	_sync_running = false
+	if _sync_requested_again:
+		_sync_requested_again = false
+		_request_library_sync()
+
+
+## Makes OpenGamepadUI's library show the itch.io games that belong in it now:
+## fetched again from itch.io when logged in, else filtered again from the
+## cache. When neither works, the games already shown stay.
+func _sync_library_menu() -> void:
+	var caching_flags: int = Cache.FLAGS.SAVE if itch.is_logged_in else Cache.FLAGS.LOAD
+	var items: Variant = await _load_library(caching_flags)
+	if items == null:
+		logger.warn("Keeping the itch.io games already shown.")
+		return
+	_remove_games_not_in(items)
+	for item in items:
+		library_manager.add_library_launch_item(library_id, item)
+
+
+func _remove_games_not_in(items: Array[LibraryLaunchItem]) -> void:
 	var game_names := {}
-	for item in await _load_library(Cache.FLAGS.SAVE):
+	for item in items:
 		game_names[item.name] = true
 	for library_item in library_manager.get_library_items():
 		if library_item.get_launch_item(library_id) != null and not game_names.has(library_item.name):
+			logger.info("Removing '" + library_item.name + "': it no longer matches the itch.io library settings.")
 			library_manager.remove_library_launch_item(library_id, library_item.name)
-	library_manager.load_library(library_id)
 
 
 ## Cached install state can be stale: butlerd may have installed, moved or
 ## lost a game since. butlerd's list of installed games has the last word.
 func _reconcile_cached_items(cached_items: Array) -> Array[LibraryLaunchItem]:
-	var caves: Variant = await _get_caves_once_butlerd_answers(_cache_has_installed_games(cached_items))
+	var caves: Variant = await _get_caves_once_butlerd_answers()
 	var caves_by_game_id := _caves_by_game_id(caves if caves != null else [])
 	var items: Array[LibraryLaunchItem] = []
 	for cached_item in cached_items:
@@ -302,62 +339,74 @@ func _reconcile_cached_items(cached_items: Array) -> Array[LibraryLaunchItem]:
 		elif item.installed:
 			# butlerd didn't answer, so the cached install state stands.
 			launch_resolver.apply_user_library_path(item)
-		if _available_on_this_platform(_game_of(item), item.installed):
-			items.append(item)
+		items.append(item)
 	return items
 
 
-func _cache_has_installed_games(cached_items: Array) -> bool:
-	for cached_item in cached_items:
-		if cached_item.get("installed", false):
-			return true
-	return false
-
-
-## Waiting only helps while butler is starting, and only matters when the
-## cache has installed games that could wrongly show as uninstalled. Returns
-## null when butlerd didn't answer.
-func _get_caves_once_butlerd_answers(wait_for_butlerd: bool) -> Variant:
+## Returns null when butlerd didn't answer, or butler couldn't be started.
+func _get_caves_once_butlerd_answers() -> Variant:
+	if not itch.is_bootstrap_finished:
+		await itch.bootstrap_finished
 	var caves: Variant = await itch.get_caves()
 	var attempts := 0
-	while caves == null and wait_for_butlerd and itch.client_started and attempts < CAVES_RETRY_ATTEMPTS:
+	while caves == null and itch.client_started and attempts < CAVES_RETRY_ATTEMPTS:
 		await get_tree().create_timer(CAVES_RETRY_INTERVAL_SEC).timeout
 		caves = await itch.get_caves()
 		attempts += 1
+	if caves == null:
+		logger.warn("butlerd didn't list the installed games. Keeping the cached install state.")
 	return caves
 
 
-func _fetch_library_items() -> Array[LibraryLaunchItem]:
+## Returns null when itch.io couldn't be asked: an empty library would remove
+## every game shown.
+func _fetch_library_items() -> Variant:
+	var games: Variant = await _owned_and_collected_games()
+	if games == null:
+		return null
 	var caves: Variant = await itch.get_caves()
 	var installed_caves: Array = caves if caves != null else []
 	_uninstall_caves_without_files(installed_caves)
 	var caves_by_game_id := _caves_by_game_id(installed_caves)
-	var games := await _owned_games()
-	games.append_array(await _visible_collection_games())
 	var items: Array[LibraryLaunchItem] = []
 	var added_game_ids := {}
 	for game in games:
 		var game_id := int(game.get("id", 0))
-		if added_game_ids.has(game_id) or not _is_listable(game, caves_by_game_id.get(game_id, {})):
+		if added_game_ids.has(game_id) or not _is_game(game):
 			continue
 		added_game_ids[game_id] = true
 		items.append(await _build_launch_item(game, caves_by_game_id.get(game_id, {})))
 	return items
 
 
-func _owned_games() -> Array:
+## Null when either list couldn't be fetched.
+func _owned_and_collected_games() -> Variant:
+	var owned_games: Variant = await _owned_games()
+	var collection_games: Variant = await _visible_collection_games()
+	if owned_games == null or collection_games == null:
+		return null
+	return owned_games + collection_games
+
+
+func _owned_games() -> Variant:
 	if not settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.SHOW_PURCHASES, true):
 		return []
+	var owned_keys: Variant = await itch.get_owned_games()
+	if owned_keys == null:
+		return null
 	var games := []
-	for owned_key in await itch.get_owned_games():
+	for owned_key in owned_keys:
 		games.append(owned_key.get("game", {}))
 	return games
 
 
-func _visible_collection_games() -> Array:
+func _visible_collection_games() -> Variant:
 	var hidden_collections: Dictionary = settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.HIDDEN_COLLECTIONS, {})
+	var collection_groups: Variant = await itch.get_collection_groups(hidden_collections)
+	if collection_groups == null:
+		return null
 	var games := []
-	for collection_group in await itch.get_collection_groups(hidden_collections):
+	for collection_group in collection_groups:
 		games.append_array(collection_group.get("games", []))
 	return games
 
@@ -386,10 +435,8 @@ func _caves_by_game_id(caves: Array) -> Dictionary:
 	return caves_by_game_id
 
 
-func _is_listable(game: Dictionary, cave: Dictionary) -> bool:
-	if game.is_empty() or game.get("classification", GAME_CLASSIFICATION) != GAME_CLASSIFICATION:
-		return false
-	return _available_on_this_platform(game, _cave_has_files(cave))
+func _is_game(game: Dictionary) -> bool:
+	return not game.is_empty() and game.get("classification", GAME_CLASSIFICATION) == GAME_CLASSIFICATION
 
 
 func _build_launch_item(game: Dictionary, cave: Dictionary) -> LibraryLaunchItem:

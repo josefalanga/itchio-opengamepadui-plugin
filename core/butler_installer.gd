@@ -11,6 +11,11 @@ const BUTLER_DIR := "user://butler"
 const LEGACY_BUTLER_DIR := "user://plugins/itch/assets/butler"
 const BUTLER_FILES: Array[String] = ["butler", "7z.so", "libc7zip.so"]
 const HTTP_OK := 200
+## butlerd starts after this check, and the library waits for butlerd, so a
+## stalled network can't hold them up longer than this.
+const VERSION_CHECK_TIMEOUT_SEC := 10.0
+## The butler archive is about 20 MB. No limit: a slow download still finishes.
+const NO_TIMEOUT_SEC := 0.0
 
 var logger := Log.get_logger("ButlerInstaller", Log.LEVEL.INFO)
 
@@ -71,7 +76,7 @@ func _broth_platform_name() -> String:
 ## reached, so callers can tell "unknown" apart from "current".
 func _fetch_latest_butler_version() -> String:
 	var latest_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), "LATEST"])
-	var body := await _download(latest_url)
+	var body := await _download(latest_url, VERSION_CHECK_TIMEOUT_SEC)
 	return body.get_string_from_utf8().strip_edges()
 
 
@@ -97,7 +102,7 @@ func _butler_is_outdated(butler_bin: String, latest_version: String) -> bool:
 
 func _install_butler(version: String) -> bool:
 	var archive_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), version, "archive", "default"])
-	var archive := await _download(archive_url)
+	var archive := await _download(archive_url, NO_TIMEOUT_SEC)
 	if archive.is_empty():
 		return false
 	var target_dir := butler_dir_path()
@@ -119,8 +124,9 @@ func _install_butler(version: String) -> bool:
 
 
 ## Returns the response body, or an empty array when the request failed.
-func _download(url: String) -> PackedByteArray:
+func _download(url: String, timeout_sec: float) -> PackedByteArray:
 	var http := HTTPRequest.new()
+	http.timeout = timeout_sec
 	add_child(http)
 	var body := PackedByteArray()
 	if http.request(url) != OK:

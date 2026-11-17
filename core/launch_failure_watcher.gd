@@ -13,8 +13,6 @@ const ModalDialog := preload("res://plugins/itch/core/modal_dialog.gd")
 const CHECK_INTERVAL_SEC := 2.0
 ## How long a game may run without a window before it counts as failed.
 const STARTUP_GRACE_PERIOD_MS := 5000
-## Runtimes that run a game file given as an argument.
-const RUNTIME_COMMANDS: Array[String] = ["love", "java"]
 
 var launch_manager := load("res://core/global/launch_manager.tres") as LaunchManager
 var logger: Logger
@@ -101,7 +99,7 @@ func _diagnose_failed_start(item: LibraryLaunchItem) -> String:
 ## The file a runtime runs, e.g. the .jar in `java -jar game.jar`: its first
 ## argument that isn't an option. "" for native games.
 func _game_file_argument(item: LibraryLaunchItem) -> String:
-	if not item.command.get_file() in RUNTIME_COMMANDS:
+	if not item.command.get_file() in LaunchResolver.runtime_commands():
 		return ""
 	for arg in item.args:
 		if not arg.begins_with("-"):

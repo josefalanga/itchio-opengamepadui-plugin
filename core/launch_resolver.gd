@@ -11,8 +11,15 @@ extends RefCounted
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
 
 const NATIVE_STRATEGY := "native"
-const LOVE_FLAVOR := "love"
-const JAR_FLAVOR := "jar"
+## Programs that run a game file, by dash's name for the kind of file.
+## `args_before_file` go between the program and the game file.
+const RUNTIMES_BY_FLAVOR := {
+	"love": {"command": "love", "label": "LÖVE", "args_before_file": []},
+	"jar": {"command": "java", "label": "Java", "args_before_file": ["-jar"]},
+}
+## Game files the folder scan looks for when there's no executable, and the
+## flavor dash would give them.
+const RUNTIME_FLAVOR_BY_EXTENSION := {"love": "love", "jar": "jar"}
 ## How deep into the install folder the fallback scan looks.
 const MAX_SCAN_DEPTH := 4
 ## Execute permission for owner, group or others (chmod 111).
@@ -45,6 +52,14 @@ static func user_library_dir() -> String:
 
 static func user_runtime_dir() -> String:
 	return "/".join([OS.get_environment("HOME"), USER_RUNTIME_DIR])
+
+
+## The program names in RUNTIMES_BY_FLAVOR, e.g. "java".
+static func runtime_commands() -> Array[String]:
+	var commands: Array[String] = []
+	for runtime in RUNTIMES_BY_FLAVOR.values():
+		commands.append(runtime["command"])
+	return commands
 
 
 static func is_runnable_file(path: String) -> bool:
@@ -91,12 +106,15 @@ func launch_from_targets(targets: Array) -> Dictionary:
 	for target in targets:
 		var strategy: Dictionary = target.get("strategy", {})
 		var target_path: String = strategy.get("fullTargetPath", "")
-		if strategy.get("strategy", "") != NATIVE_STRATEGY or not _looks_like_game_binary(target_path):
+		var skip_reason := _reason_to_skip_target(strategy, target_path)
+		if skip_reason != "":
+			logger.info("Skipping launch target " + target_path + ": " + skip_reason)
 			continue
 		var launch := _launch_for_target(target_path, _target_flavor(strategy), _manifest_args(target))
 		if launch["command"] != "":
 			logger.info("Launching " + target_path + " (from butlerd's launch targets)")
 			return launch
+		logger.info("Skipping launch target " + target_path + ": it can't be run")
 	return NO_LAUNCH
 
 
@@ -105,18 +123,27 @@ func launch_from_folder_scan(install_folder: String) -> Dictionary:
 		if _looks_like_game_binary(path):
 			logger.info("Launching " + path + " (the largest executable in the install folder)")
 			return {"command": path, "args": []}
-	for path in _find_files_largest_first(install_folder, ["(", "-name", "*.love", "-o", "-name", "*.jar", ")"]):
+	for path in _find_files_largest_first(install_folder, _runtime_game_file_filters()):
 		if not path.contains(BUTLER_METADATA_DIR):
-			return _launch_for_target(path, path.get_extension(), [])
+			logger.info("Found the game file " + path + " in the install folder")
+			return _launch_for_target(path, RUNTIME_FLAVOR_BY_EXTENSION.get(path.get_extension(), ""), [])
+	logger.warn("Nothing launchable found in " + install_folder)
 	return NO_LAUNCH
 
 
+## "" when the target can be tried.
+func _reason_to_skip_target(strategy: Dictionary, target_path: String) -> String:
+	var strategy_name: String = strategy.get("strategy", "")
+	if strategy_name != NATIVE_STRATEGY:
+		return "its launch strategy is '" + strategy_name + "', and only native games can be launched"
+	if not _looks_like_game_binary(target_path):
+		return "it isn't the game itself (debug stub, shared library or butler metadata)"
+	return ""
+
+
 func _launch_for_target(target_path: String, flavor: String, extra_args: Array) -> Dictionary:
-	match flavor:
-		LOVE_FLAVOR:
-			return _launch_with_runtime("love", "LÖVE", [target_path] + extra_args)
-		JAR_FLAVOR:
-			return _launch_with_runtime("java", "Java", ["-jar", target_path] + extra_args)
+	if RUNTIMES_BY_FLAVOR.has(flavor):
+		return _launch_with_runtime(RUNTIMES_BY_FLAVOR[flavor], target_path, extra_args)
 	if is_runnable_file(target_path):
 		return {"command": target_path, "args": extra_args}
 	return NO_LAUNCH
@@ -135,12 +162,14 @@ func _manifest_args(target: Dictionary) -> Array:
 	return args if args is Array else []
 
 
-func _launch_with_runtime(runtime_name: String, runtime_label: String, args: Array) -> Dictionary:
-	var runtime_path := _find_runtime(runtime_name)
+## `runtime` is one of RUNTIMES_BY_FLAVOR.
+func _launch_with_runtime(runtime: Dictionary, game_file: String, extra_args: Array) -> Dictionary:
+	var runtime_command: String = runtime["command"]
+	var runtime_path := _find_runtime(runtime_command)
 	if runtime_path == "":
-		logger.warn("This is a " + runtime_label + " game, but no '" + runtime_name + "' runtime was found. Drop one into " + user_runtime_dir())
+		logger.warn("This is a " + runtime["label"] + " game, but no '" + runtime_command + "' runtime was found. Drop one into " + user_runtime_dir())
 		return NO_LAUNCH
-	return {"command": runtime_path, "args": args}
+	return {"command": runtime_path, "args": runtime["args_before_file"] + [game_file] + extra_args}
 
 
 ## Looks in the user runtime dir first, then PATH.
@@ -160,6 +189,17 @@ func _looks_like_game_binary(path: String) -> bool:
 		if path.ends_with(suffix):
 			return false
 	return true
+
+
+## `find` arguments matching the files of RUNTIME_FLAVOR_BY_EXTENSION, e.g.
+## ( -name *.love -o -name *.jar ).
+func _runtime_game_file_filters() -> Array:
+	var name_filters := []
+	for extension in RUNTIME_FLAVOR_BY_EXTENSION:
+		if not name_filters.is_empty():
+			name_filters.append("-o")
+		name_filters.append_array(["-name", "*." + extension])
+	return ["("] + name_filters + [")"]
 
 
 ## Regular files matching `find_filters` (extra `find` arguments), largest

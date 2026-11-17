@@ -67,6 +67,8 @@ var proc: InteractiveProcess
 var socket: StreamPeerTCP
 var state := STATE.BOOT
 var client_started := false
+## True once butler was looked for and, if found, started.
+var is_bootstrap_finished := false
 var is_logged_in := false
 var profile := {}
 var logger := Log.get_logger("ItchClient", Log.LEVEL.INFO)
@@ -88,18 +90,22 @@ func _ready() -> void:
 
 
 func bootstrap() -> void:
+	client_started = await _start_butlerd()
+	is_bootstrap_finished = true
+	bootstrap_finished.emit.call_deferred()
+
+
+## Returns true when the butlerd process is running.
+func _start_butlerd() -> bool:
 	var butler_bin := await _butler_installer.ensure_butler()
 	if butler_bin == "":
-		bootstrap_finished.emit.call_deferred()
-		return
+		return false
 	proc = InteractiveProcess.new(butler_bin, _butlerd_arguments())
 	if proc.start() != OK:
 		logger.error("Unable to spawn butlerd")
-		bootstrap_finished.emit.call_deferred()
-		return
-	client_started = true
+		return false
 	state = STATE.WAITING_HANDSHAKE
-	bootstrap_finished.emit.call_deferred()
+	return true
 
 
 func _butlerd_arguments() -> Array:
@@ -382,53 +388,57 @@ func _profile_id() -> int:
 #region Library
 
 ## Every game the profile owns a download key for, as {"downloadKey", "game"}.
-func get_owned_games() -> Array:
+## Returns null when itch.io couldn't be asked, so callers can tell that apart
+## from "owns nothing".
+func get_owned_games() -> Variant:
 	return await _run_on_thread(_get_owned_games)
 
 
-func _get_owned_games() -> Array:
+func _get_owned_games() -> Variant:
 	if not is_logged_in:
-		return []
-	var result := await _fetch("Fetch.ProfileOwnedKeys", {"profileId": _profile_id()})
-	return result.get("items", [])
+		return null
+	return _items_or_null(await _fetch("Fetch.ProfileOwnedKeys", {"profileId": _profile_id()}))
 
 
-## The profile's collections, each with its "id" and "title".
-func get_collections() -> Array:
+## The profile's collections, each with its "id" and "title". Returns null
+## when itch.io couldn't be asked.
+func get_collections() -> Variant:
 	return await _run_on_thread(_get_collections)
 
 
-func _get_collections() -> Array:
+func _get_collections() -> Variant:
 	if not is_logged_in:
-		return []
-	var result := await _fetch("Fetch.ProfileCollections", {"profileId": _profile_id()})
-	return result.get("items", [])
+		return null
+	return _items_or_null(await _fetch("Fetch.ProfileCollections", {"profileId": _profile_id()}))
 
 
 ## Every collection except the hidden ones, as {"id", "title", "games"}.
 ## Collection games aren't necessarily owned: users also collect free games.
-## `hidden_collection_ids` holds collection ids as strings.
-func get_collection_groups(hidden_collection_ids: Dictionary = {}) -> Array:
+## `hidden_collection_ids` holds collection ids as strings. Returns null when
+## any collection couldn't be fetched, since a partial list would drop games.
+func get_collection_groups(hidden_collection_ids: Dictionary = {}) -> Variant:
 	return await _run_on_thread(_get_collection_groups.bind(hidden_collection_ids))
 
 
-func _get_collection_groups(hidden_collection_ids: Dictionary) -> Array:
+func _get_collection_groups(hidden_collection_ids: Dictionary) -> Variant:
+	var collections: Variant = await _get_collections()
+	if collections == null:
+		return null
 	var groups := []
-	var collections := await _get_collections()
 	for collection in collections:
 		var collection_id: int = collection.get("id", 0)
 		if hidden_collection_ids.has(str(collection_id)):
 			continue
-		groups.append({
-			"id": collection_id,
-			"title": collection.get("title", ""),
-			"games": await _fetch_collection_games(collection_id),
-		})
+		var games: Variant = await _fetch_collection_games(collection_id)
+		if games == null:
+			return null
+		groups.append({"id": collection_id, "title": collection.get("title", ""), "games": games})
 	return groups
 
 
-## Collection games come in pages linked by a cursor.
-func _fetch_collection_games(collection_id: int) -> Array:
+## Collection games come in pages linked by a cursor. Returns null when a page
+## couldn't be fetched.
+func _fetch_collection_games(collection_id: int) -> Variant:
 	var games := []
 	var cursor: Variant = null
 	while true:
@@ -436,6 +446,8 @@ func _fetch_collection_games(collection_id: int) -> Array:
 		if cursor != null:
 			params["cursor"] = cursor
 		var result := await _fetch("Fetch.Collection.Games", params)
+		if result.has("error"):
+			return null
 		for collection_game in result.get("items", []):
 			var game: Dictionary = collection_game.get("game", {})
 			if not game.is_empty():
@@ -453,10 +465,14 @@ func get_caves() -> Variant:
 
 
 func _get_caves() -> Variant:
-	var result := await _fetch("Fetch.Caves", {})
-	if result.has("error"):
+	return _items_or_null(await _fetch("Fetch.Caves", {}))
+
+
+## The "items" of a Fetch.* result, or null when the fetch failed.
+func _items_or_null(fetch_result: Dictionary) -> Variant:
+	if fetch_result.has("error"):
 		return null
-	return result.get("items", [])
+	return fetch_result.get("items", [])
 
 
 ## The uploads butlerd considers compatible with this machine for a game.
@@ -565,17 +581,19 @@ func install(game: Dictionary, options: Dictionary = {}) -> bool:
 
 func _install(game: Dictionary, options: Dictionary) -> bool:
 	var game_id: int = int(game.get("id", 0))
-	var upload := await _choose_compatible_upload(game_id, options.get(UPLOAD_OPTION, ""))
-	if upload.is_empty():
-		_report_install_failure(game, "No compatible upload found for this game.")
-		return false
 	var installed_cave: Variant = await _find_installed_cave(game_id)
 	if installed_cave == null:
 		_report_install_failure(game, "Couldn't check whether this game is already installed. Try again.")
 		return false
+	# butlerd refuses a second install of the same upload, and the library
+	# only offers Install when its cached state missed this install.
 	if not installed_cave.is_empty():
-		logger.info("Game " + str(game_id) + " is already installed in cave " + str(installed_cave.get("id", "")))
+		logger.info("Game " + str(game_id) + " is already installed in cave " + str(installed_cave.get("id", "")) + ". Using that install, the picked upload and location are ignored.")
 		return true
+	var upload := await _choose_compatible_upload(game_id, options.get(UPLOAD_OPTION, ""))
+	if upload.is_empty():
+		_report_install_failure(game, "No compatible upload found for this game.")
+		return false
 	var queue_params := {
 		"game": game,
 		"upload": upload,
