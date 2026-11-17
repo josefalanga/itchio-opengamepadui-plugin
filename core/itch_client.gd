@@ -599,7 +599,6 @@ func _install(game: Dictionary, options: Dictionary) -> bool:
 		"upload": upload,
 		"reason": "install",
 		"installLocationId": await _install_location_from(options),
-		"queueDownload": true,
 	}
 	return await _queue_and_perform_install(game, queue_params)
 
@@ -626,7 +625,6 @@ func _update(game: Dictionary, cave_id: String, update_choice: Dictionary) -> bo
 		"game": game,
 		"upload": update_choice.get("upload", {}),
 		"reason": "update",
-		"queueDownload": true,
 	}
 	if update_build is Dictionary:
 		queue_params["build"] = update_build
@@ -699,6 +697,10 @@ func _find_installed_cave(game_id: int) -> Variant:
 	return installed_cave
 
 
+## Install.Queue is called without queueDownload: that flag also records a
+## download for butler's own download loop (Downloads.Drive), which this plugin
+## doesn't run. Nothing would ever mark it finished, and butlerd refuses to
+## queue an update for a game with an unfinished download.
 func _queue_and_perform_install(game: Dictionary, queue_params: Dictionary) -> bool:
 	var queue_result := await _rpc_call("Install.Queue", queue_params)
 	if MISSING_DOWNLOAD_KEY_ERROR in _rpc_error_message(queue_result):

@@ -24,6 +24,10 @@ const RUNTIME_FLAVOR_BY_EXTENSION := {"love": "love", "jar": "jar"}
 const MAX_SCAN_DEPTH := 4
 ## Execute permission for owner, group or others (chmod 111).
 const ANY_EXECUTE_PERMISSION := 0b001_001_001
+## How files Linux runs directly begin: ELF binaries and scripts. Installs
+## can also hold macOS or Windows binaries with the execute bit set.
+const LINUX_EXECUTABLE_SIGNATURES: Array[String] = ["\u007fELF", "#!"]
+const SIGNATURE_LENGTH_BYTES := 4
 const BUTLER_METADATA_DIR := "/.itch/"
 ## Not the game itself: shared libraries, Windows binaries, Unity debug stubs,
 ## and Unity data files that keep their execute bit from the zip.
@@ -120,7 +124,7 @@ func launch_from_targets(targets: Array) -> Dictionary:
 
 func launch_from_folder_scan(install_folder: String) -> Dictionary:
 	for path in _find_files_largest_first(install_folder, ["-executable"]):
-		if _looks_like_game_binary(path):
+		if _looks_like_game_binary(path) and _is_linux_executable(path):
 			logger.info("Launching " + path + " (the largest executable in the install folder)")
 			return {"command": path, "args": []}
 	for path in _find_files_largest_first(install_folder, _runtime_game_file_filters()):
@@ -189,6 +193,17 @@ func _looks_like_game_binary(path: String) -> bool:
 		if path.ends_with(suffix):
 			return false
 	return true
+
+
+func _is_linux_executable(path: String) -> bool:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return false
+	var file_start := file.get_buffer(SIGNATURE_LENGTH_BYTES).get_string_from_ascii()
+	for signature in LINUX_EXECUTABLE_SIGNATURES:
+		if file_start.begins_with(signature):
+			return true
+	return false
 
 
 ## `find` arguments matching the files of RUNTIME_FLAVOR_BY_EXTENSION, e.g.
