@@ -32,30 +32,35 @@ func _on_itch_bootstrap_finished() -> void:
 		_notify("Unable to start the itch.io (butlerd) client")
 
 
-## butlerd remembers past logins, so a saved session is tried before the
-## credentials in the settings.
+## butlerd remembers past logins, so its saved session is resumed. Older
+## versions of this plugin saved the API key in the settings: it's used once
+## when butlerd has no session, and removed after any successful login.
 func _on_itch_client_ready() -> void:
 	if await itch.try_saved_login():
 		return
-	var login_method: int = settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.LOGIN_METHOD, SettingsKeys.LOGIN_METHODS.API_KEY)
-	var api_key: String = settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.API_KEY, "")
-	if login_method == SettingsKeys.LOGIN_METHODS.API_KEY and api_key != "":
-		itch.login_with_api_key(api_key)
-	elif login_method == SettingsKeys.LOGIN_METHODS.API_KEY:
-		_notify("itch.io API key required. Add one in the plugin settings.")
+	var legacy_api_key: String = settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.API_KEY, "")
+	if legacy_api_key != "":
+		itch.login_with_api_key(legacy_api_key)
 	else:
-		# Passwords aren't saved, so a password login needs the settings screen.
 		_notify("itch.io: open the plugin settings to log in")
 
 
 func _on_itch_logged_in(status: ItchClient.LOGIN_STATUS, logged_in_profile: Dictionary) -> void:
 	match status:
 		ItchClient.LOGIN_STATUS.OK:
+			_remove_legacy_api_key()
 			_notify("Logged in to itch.io as " + logged_in_profile.get("user", {}).get("username", ""))
 		ItchClient.LOGIN_STATUS.UNSUPPORTED_CHALLENGE:
 			_notify("itch.io asked for a two-factor code or captcha. Log in with an API key instead.")
 		_:
 			_notify("Failed to log in to itch.io. Check your credentials in the plugin settings.")
+
+
+func _remove_legacy_api_key() -> void:
+	if settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.API_KEY, "") == "":
+		return
+	settings_manager.set_value(SettingsKeys.SECTION, SettingsKeys.API_KEY, "")
+	logger.info("Removed the API key saved by an older version. butlerd keeps the session instead.")
 
 
 func _notify(text: String) -> void:

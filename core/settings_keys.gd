@@ -4,6 +4,7 @@ extends RefCounted
 
 const SECTION := "plugin.itch"
 const LOGIN_METHOD := "login_method"
+## Only read to migrate older versions, which saved the API key here.
 const API_KEY := "api_key"
 const USERNAME := "username"
 ## Hide games that don't list the current OS among their platforms.

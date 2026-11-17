@@ -1,4 +1,4 @@
-[gd_scene load_steps=7 format=3 uid="uid://itch_settings_scene"]
+[gd_scene load_steps=8 format=3 uid="uid://itch_settings_scene"]
 
 [ext_resource type="Script" path="res://plugins/itch/core/itch_settings.gd" id="1"]
 [ext_resource type="PackedScene" uid="uid://d1hlp6c8wrqgv" path="res://core/ui/components/status.tscn" id="2"]
@@ -6,6 +6,7 @@
 [ext_resource type="PackedScene" uid="uid://d1qb7euwlu7bh" path="res://core/ui/components/toggle.tscn" id="4"]
 [ext_resource type="PackedScene" uid="uid://c71ayw7pcw6u6" path="res://core/ui/components/card_button.tscn" id="5"]
 [ext_resource type="PackedScene" uid="uid://xei5afwefxud" path="res://core/ui/components/dropdown.tscn" id="6"]
+[ext_resource type="PackedScene" uid="uid://dithv38oqgy58" path="res://core/ui/components/section_label.tscn" id="7"]
 
 [node name="ItchSettings" type="MarginContainer"]
 anchors_preset = 15
@@ -21,91 +22,91 @@ size_flags_horizontal = 3
 size_flags_vertical = 0
 theme_override_constants/separation = 10
 
-[node name="Status" parent="ContentContainer" instance=ExtResource("2")]
+[node name="AccountStatus" parent="ContentContainer" instance=ExtResource("2")]
 unique_name_in_owner = true
 layout_mode = 2
-title = "Status"
-description = ""
-status = 2
-color = "red"
-
-[node name="ConnectedStatus" parent="ContentContainer" instance=ExtResource("2")]
-unique_name_in_owner = true
-layout_mode = 2
-title = "Connected"
-description = ""
+title = "itch.io"
+description = "Starting itch.io..."
+status = 4
 color = "gray"
 
-[node name="LoggedInStatus" parent="ContentContainer" instance=ExtResource("2")]
+[node name="LoginForm" type="VBoxContainer" parent="ContentContainer"]
 unique_name_in_owner = true
 layout_mode = 2
-title = "Logged In"
-description = ""
-color = "gray"
+theme_override_constants/separation = 10
 
-[node name="HSeparator" type="HSeparator" parent="ContentContainer"]
-layout_mode = 2
-
-[node name="LoginMethod" parent="ContentContainer" instance=ExtResource("6")]
+[node name="LoginMethod" parent="ContentContainer/LoginForm" instance=ExtResource("6")]
 unique_name_in_owner = true
 layout_mode = 2
 title = "Login Method"
 description = ""
 
-[node name="ApiKeyInput" parent="ContentContainer" instance=ExtResource("3")]
+[node name="ApiKeyInput" parent="ContentContainer/LoginForm" instance=ExtResource("3")]
 unique_name_in_owner = true
 layout_mode = 2
 title = "API Key"
-description = "Get an API key from https://itch.io/user/settings/api-keys"
+description = "Recommended. Create one at https://itch.io/user/settings/api-keys"
 secret = true
 
-[node name="UsernameInput" parent="ContentContainer" instance=ExtResource("3")]
+[node name="UsernameInput" parent="ContentContainer/LoginForm" instance=ExtResource("3")]
 unique_name_in_owner = true
 layout_mode = 2
 title = "Username"
 description = ""
 visible = false
 
-[node name="PasswordInput" parent="ContentContainer" instance=ExtResource("3")]
+[node name="PasswordInput" parent="ContentContainer/LoginForm" instance=ExtResource("3")]
 unique_name_in_owner = true
 layout_mode = 2
 title = "Password"
-description = ""
+description = "Accounts with two-factor authentication can't log in with a password. Use an API key instead."
 secret = true
 visible = false
 
-[node name="HSeparatorLogin" type="HSeparator" parent="ContentContainer"]
+[node name="LoginErrorLabel" type="Label" parent="ContentContainer/LoginForm"]
+unique_name_in_owner = true
+visible = false
 layout_mode = 2
+theme_override_colors/font_color = Color(1, 0.4, 0.4, 1)
+autowrap_mode = 3
 
-[node name="SaveButton" parent="ContentContainer" instance=ExtResource("5")]
+[node name="LoginButton" parent="ContentContainer/LoginForm" instance=ExtResource("5")]
 unique_name_in_owner = true
 layout_mode = 2
-text = "Save and Log In"
+text = "Log in"
 
 [node name="LogoutButton" parent="ContentContainer" instance=ExtResource("5")]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
-text = "Logout"
+text = "Log out"
 
-[node name="HSeparator2" type="HSeparator" parent="ContentContainer"]
+[node name="LibrarySection" type="VBoxContainer" parent="ContentContainer"]
+unique_name_in_owner = true
+visible = false
 layout_mode = 2
+theme_override_constants/separation = 10
 
-[node name="FilterUnsupported" parent="ContentContainer" instance=ExtResource("4")]
+[node name="LibraryLabel" parent="ContentContainer/LibrarySection" instance=ExtResource("7")]
+layout_mode = 2
+text = "Library"
+
+[node name="FilterUnsupported" parent="ContentContainer/LibrarySection" instance=ExtResource("4")]
 unique_name_in_owner = true
 layout_mode = 2
 text = "Only show games available on this platform"
 button_pressed = true
 
-[node name="ShowPurchases" parent="ContentContainer" instance=ExtResource("4")]
+[node name="ShowPurchases" parent="ContentContainer/LibrarySection" instance=ExtResource("4")]
 unique_name_in_owner = true
 layout_mode = 2
-text = "Show main purchases"
+text = "Show purchased games"
 button_pressed = true
 
-[node name="CollectionsLabel" type="Label" parent="ContentContainer"]
+[node name="CollectionsLabel" type="Label" parent="ContentContainer/LibrarySection"]
 layout_mode = 2
 text = "Show collections:"
 
-[node name="CollectionsContainer" type="VBoxContainer" parent="ContentContainer"]
+[node name="CollectionsContainer" type="VBoxContainer" parent="ContentContainer/LibrarySection"]
 unique_name_in_owner = true
 layout_mode = 2
