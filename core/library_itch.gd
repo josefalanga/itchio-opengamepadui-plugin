@@ -172,25 +172,6 @@ func uninstall(item: LibraryLaunchItem) -> void:
 		update_button.focus_launch_button()
 
 
-## butlerd has no move call, so this uninstalls and installs into the new
-## location, like the official itch.io app. Saves live outside the install
-## folder, so they're kept.
-func move(item: LibraryLaunchItem, to_location: Library.InstallLocation) -> void:
-	var cave_id := item.provider_app_id
-	var success := await itch.uninstall(cave_id)
-	if success:
-		update_tracker.forget(cave_id)
-		_mark_not_installed(item)
-		_installing_item = item
-		success = await itch.install(_game_of(item), {ItchClient.INSTALL_LOCATION_OPTION: to_location.id})
-		_installing_item = null
-	if success:
-		await _point_item_at_installed_game(item)
-	logger.info("Move of '" + item.name + "' finished. Success: " + str(success))
-	_emit_when_install_manager_waits(move_completed, item, success)
-	_refresh_library_menu(item)
-
-
 func has_update(item: LibraryLaunchItem) -> bool:
 	return item.installed and update_tracker.has_update(item.provider_app_id)
 
