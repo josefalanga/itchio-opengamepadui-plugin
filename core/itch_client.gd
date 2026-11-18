@@ -40,11 +40,16 @@ const LOGIN_CHALLENGE_REQUESTS: Array[String] = ["Profile.RequestCaptcha", "Prof
 const MISSING_DOWNLOAD_KEY_ERROR := "you must buy this game to download"
 ## butler's panic when it resumes a download from a corrupt checkpoint.
 const DOWNLOAD_RESUME_PANIC_ERROR := "slice bounds out of range"
+## The error calls get when butlerd's connection closes before it answered.
+const CONNECTION_LOST_ERROR := "the connection to butlerd was lost"
 
 enum STATE {
 	BOOT,
 	WAITING_HANDSHAKE,
 	CONNECTED,
+	## butlerd closed the connection (it crashed or was killed). Nothing will
+	## be answered any more.
+	DISCONNECTED,
 }
 
 enum LOGIN_STATUS {
@@ -60,6 +65,7 @@ signal bootstrap_finished
 signal client_ready
 signal logged_in(status: LOGIN_STATUS, profile: Dictionary)
 signal logged_out
+signal connection_lost
 ## Install or update progress, from 0.0 to 1.0.
 signal install_progressed(progress: float)
 signal install_failed(game_title: String, message: String)
@@ -77,6 +83,10 @@ var logger := Log.get_logger("ItchClient", Log.LEVEL.INFO)
 var _stdout_buffer := ""
 var _socket_buffer := PackedByteArray()
 var _next_request_id := 1
+## Ids of the requests still waiting for butlerd's answer. Requests are sent
+## from the client thread and answered on the main thread, hence the mutex.
+var _pending_request_ids := {}
+var _pending_requests_mutex := Mutex.new()
 var _default_install_location_id := ""
 var _login_challenge_rejected := false
 var _butler_installer := ButlerInstaller.new()
@@ -158,6 +168,9 @@ func _read_handshake() -> void:
 ## split across two reads still decodes correctly.
 func _read_rpc_messages() -> void:
 	socket.poll()
+	if socket.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		_handle_lost_connection()
+		return
 	var available_bytes := socket.get_available_bytes()
 	if available_bytes <= 0:
 		return
@@ -171,6 +184,19 @@ func _read_rpc_messages() -> void:
 		_socket_buffer = _socket_buffer.slice(newline_index + 1)
 		_dispatch_rpc_message(_parse_json_line(line))
 		newline_index = _socket_buffer.find(NEWLINE_BYTE)
+
+
+## Every call still waiting gets an error answer, so none of them hang, and
+## later calls fail right away (_rpc_call checks the state).
+func _handle_lost_connection() -> void:
+	state = STATE.DISCONNECTED
+	_pending_requests_mutex.lock()
+	var waiting_request_ids := _pending_request_ids.keys()
+	_pending_requests_mutex.unlock()
+	logger.error("Lost the connection to butlerd (socket status " + str(socket.get_status()) + "). Failing " + str(waiting_request_ids.size()) + " waiting call(s).")
+	for request_id in waiting_request_ids:
+		rpc_response.emit.call_deferred(request_id, null, {"message": CONNECTION_LOST_ERROR})
+	connection_lost.emit.call_deferred()
 
 
 func _dispatch_rpc_message(message: Dictionary) -> void:
@@ -264,15 +290,27 @@ func _rpc_call(method: String, params: Dictionary = {}) -> Dictionary:
 	var request_id := _next_request_id
 	_next_request_id += 1
 	var request := {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+	_set_request_pending(request_id, true)
 	_send_line(JSON.stringify(_normalize_json(request)))
+	# rpc_response's arguments: id, result, error.
 	var response: Array = [-1, null, null]
 	while response[0] != request_id:
 		response = await rpc_response
+	_set_request_pending(request_id, false)
 	if response[2] != null:
 		return {"error": response[2]}
 	if response[1] is Dictionary:
 		return response[1]
 	return {}
+
+
+func _set_request_pending(request_id: int, is_pending: bool) -> void:
+	_pending_requests_mutex.lock()
+	if is_pending:
+		_pending_request_ids[request_id] = true
+	else:
+		_pending_request_ids.erase(request_id)
+	_pending_requests_mutex.unlock()
 
 
 ## butlerd answers Fetch.* calls from its local cache and flags `stale` when

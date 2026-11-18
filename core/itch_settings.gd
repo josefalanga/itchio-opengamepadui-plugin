@@ -14,6 +14,7 @@ const ITCH_ICON := preload("res://plugins/itch/assets/itch.svg")
 enum ACCOUNT_STATE {
 	STARTING,
 	FAILED_TO_START,
+	CONNECTION_LOST,
 	LOGGED_OUT,
 	LOGGING_IN,
 	LOGGED_IN,
@@ -70,6 +71,7 @@ func _connect_signals() -> void:
 	itch.client_ready.connect(_on_itch_client_ready)
 	itch.logged_in.connect(_on_itch_logged_in)
 	itch.logged_out.connect(_on_itch_logged_out)
+	itch.connection_lost.connect(_on_itch_connection_lost)
 	login_button.pressed.connect(_on_login_button_pressed)
 	logout_button.pressed.connect(_on_logout_button_pressed)
 	login_method_dropdown.item_selected.connect(_on_login_method_dropdown_item_selected)
@@ -80,6 +82,8 @@ func _connect_signals() -> void:
 #region Account state
 
 func _account_state() -> ACCOUNT_STATE:
+	if itch.state == ItchClient.STATE.DISCONNECTED:
+		return ACCOUNT_STATE.CONNECTION_LOST
 	if itch.is_logged_in:
 		return ACCOUNT_STATE.LOGGED_IN
 	if _is_login_in_progress:
@@ -106,6 +110,8 @@ func _show_account_status(account_state: ACCOUNT_STATE) -> void:
 			_set_account_status("Starting itch.io...", StatusPanel.STATUS.PAUSED, "gray")
 		ACCOUNT_STATE.FAILED_TO_START:
 			_set_account_status("The itch.io client (butler) couldn't start. Check your network and restart.", StatusPanel.STATUS.CANCELLED, "red")
+		ACCOUNT_STATE.CONNECTION_LOST:
+			_set_account_status("The itch.io client (butler) stopped. Restart OpenGamepadUI.", StatusPanel.STATUS.CANCELLED, "red")
 		ACCOUNT_STATE.LOGGED_OUT:
 			_set_account_status("Not logged in", StatusPanel.STATUS.ALERT, "orange")
 		ACCOUNT_STATE.LOGGING_IN:
@@ -214,6 +220,10 @@ func _on_itch_logged_in(login_status: ItchClient.LOGIN_STATUS, _profile: Diction
 
 func _on_itch_logged_out() -> void:
 	_remove_collection_toggles()
+	_show_account_state()
+
+
+func _on_itch_connection_lost() -> void:
 	_show_account_state()
 
 #endregion

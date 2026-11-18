@@ -19,6 +19,7 @@ func _ready() -> void:
 	itch.bootstrap_finished.connect(_on_itch_bootstrap_finished)
 	itch.client_ready.connect(_on_itch_client_ready)
 	itch.logged_in.connect(_on_itch_logged_in)
+	itch.connection_lost.connect(_on_itch_connection_lost)
 	add_child(itch)
 	add_child(load("res://plugins/itch/core/library_itch.tscn").instantiate())
 
@@ -54,6 +55,10 @@ func _on_itch_logged_in(status: ItchClient.LOGIN_STATUS, logged_in_profile: Dict
 			_notify("itch.io asked for a two-factor code or captcha. Log in with an API key instead.")
 		_:
 			_notify("Failed to log in to itch.io. Check your credentials in the plugin settings.")
+
+
+func _on_itch_connection_lost() -> void:
+	_notify("The itch.io client (butler) stopped. Restart OpenGamepadUI to use your itch.io games.")
 
 
 func _remove_legacy_api_key() -> void:
