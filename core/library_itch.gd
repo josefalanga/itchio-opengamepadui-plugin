@@ -4,6 +4,7 @@ extends Library
 ## and updated through butlerd.
 
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
+const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
 const SettingsKeys := preload("res://plugins/itch/core/settings_keys.gd")
 const LaunchResolver := preload("res://plugins/itch/core/launch_resolver.gd")
 const LaunchFailureWatcher := preload("res://plugins/itch/core/launch_failure_watcher.gd")
@@ -22,8 +23,6 @@ const SIZE_UNITS: Array[String] = ["B", "KB", "MB", "GB", "TB"]
 ## cached install state.
 const CAVES_RETRY_ATTEMPTS := 10
 const CAVES_RETRY_INTERVAL_SEC := 0.5
-## butlerd's platform names, by OS.get_name().
-const PLATFORM_BY_OS_NAME := {"Linux": "linux", "macOS": "osx", "Windows": "windows"}
 ## Settings that change which games the library shows.
 const LIBRARY_CONTENT_SETTINGS: Array[String] = [
 	SettingsKeys.FILTER_UNSUPPORTED, SettingsKeys.SHOW_PURCHASES, SettingsKeys.HIDDEN_COLLECTIONS,
@@ -99,14 +98,15 @@ func get_available_install_locations(_item: LibraryLaunchItem = null) -> Array[L
 	return install_locations
 
 
-## Lets the user pick the upload to install when a game has several
-## compatible ones (platform builds, demo and full version, ...).
+## Lets the user pick the upload to install when a game has several builds
+## that run here (32 and 64 bit, demo and full version, Windows through
+## wine, ...).
 func get_install_options(item: LibraryLaunchItem) -> Array[Library.InstallOption]:
 	var game_id := int(_game_of(item).get("id", 0))
 	if item.installed or game_id == 0:
 		return []
 	var upload_labels := []
-	for upload in await itch.get_compatible_uploads(game_id):
+	for upload in await itch.get_installable_uploads(game_id):
 		var upload_name: String = upload.get("displayName", "")
 		if upload_name == "":
 			upload_name = upload.get("filename", "")
@@ -451,12 +451,12 @@ func _build_launch_item(game: Dictionary, cave: Dictionary) -> LibraryLaunchItem
 
 
 ## Installed games always show: they run here whatever platforms itch.io
-## lists. Games without platform info (HTML5, ...) hide while filtering.
+## lists. Games without a build that runs here (HTML5 only, Windows only
+## without wine, ...) hide while filtering.
 func _available_on_this_platform(game: Dictionary, installed: bool) -> bool:
 	if installed or not settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.FILTER_UNSUPPORTED, true):
 		return true
-	var this_platform: String = PLATFORM_BY_OS_NAME.get(OS.get_name(), "")
-	return game.get("platforms", {}).get(this_platform, "") != ""
+	return HostPlatforms.lists_runnable_platform(game)
 
 #endregion
 

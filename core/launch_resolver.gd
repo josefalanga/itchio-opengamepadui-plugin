@@ -7,8 +7,13 @@ extends RefCounted
 ## Unity games it only finds the debug stubs (UnityPlayer_s.debug), so files that
 ## aren't the game itself are skipped. When nothing usable is left, the largest
 ## executable in the install folder is used.
+##
+## Targets for another platform (Windows builds through wine) come with the
+## wrapper program butlerd found for them, and are started through it the way
+## butlerd's own launcher does (endpoints/launch/launchers/native).
 
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
+const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
 
 const NATIVE_STRATEGY := "native"
 ## Programs that run a game file, by dash's name for the kind of file.
@@ -20,10 +25,21 @@ const RUNTIMES_BY_FLAVOR := {
 ## Game files the folder scan looks for when there's no executable, and the
 ## flavor dash would give them.
 const RUNTIME_FLAVOR_BY_EXTENSION := {"love": "love", "jar": "jar"}
+## Settings for the wrapper programs butlerd runs other platforms' builds
+## with, by program name, so games start without asking anything:
+## - `env`: extra environment. wine's Mono and Gecko installers would ask
+##   for confirmation while a new prefix is created.
+## - `state_dir_env`: the variable naming the folder the wrapper keeps its
+##   state in. It gets a folder of its own under WRAPPER_STATE_DIR, so the
+##   user's own setup (~/.wine) is never touched.
+const WRAPPER_SETTINGS_BY_COMMAND := {
+	"wine": {"env": {"WINEDLLOVERRIDES": "mscoree,mshtml="}, "state_dir_env": "WINEPREFIX"},
+}
+## Next to butler.db, because OpenGamepadUI trashes the plugin directory on
+## every plugin update.
+const WRAPPER_STATE_DIR := "user://butler/wrappers"
 ## How deep into the install folder the fallback scan looks.
 const MAX_SCAN_DEPTH := 4
-## Execute permission for owner, group or others (chmod 111).
-const ANY_EXECUTE_PERMISSION := 0b001_001_001
 ## How files Linux runs directly begin: ELF binaries and scripts. Installs
 ## can also hold macOS or Windows binaries with the execute bit set.
 const LINUX_EXECUTABLE_SIGNATURES: Array[String] = ["\u007fELF", "#!"]
@@ -66,24 +82,20 @@ static func runtime_commands() -> Array[String]:
 	return commands
 
 
-static func is_runnable_file(path: String) -> bool:
-	if path == "" or not FileAccess.file_exists(path):
-		return false
-	return FileAccess.get_unix_permissions(path) & ANY_EXECUTE_PERMISSION != 0
-
-
 ## Configures a launch item to run the game installed in a butlerd cave.
 func apply_to_item(item: LibraryLaunchItem, cave: Dictionary) -> void:
 	var install_folder: String = cave.get("installInfo", {}).get("installFolder", "")
 	var launch := await resolve(cave.get("id", ""), install_folder)
-	item.cwd = install_folder
+	item.cwd = launch.get("cwd", install_folder)
 	item.command = launch["command"]
 	item.args = launch["args"]
+	item.env.merge(launch.get("env", {}), true)
 	apply_user_library_path(item)
 
 
 ## Returns {"command": String, "args": Array}, with an empty command when
-## nothing launchable was found.
+## nothing launchable was found. Launches through a wrapper also carry the
+## "cwd" and "env" they need.
 func resolve(cave_id: String, install_folder: String) -> Dictionary:
 	if install_folder == "":
 		return NO_LAUNCH
@@ -114,7 +126,7 @@ func launch_from_targets(targets: Array) -> Dictionary:
 		if skip_reason != "":
 			logger.info("Skipping launch target " + target_path + ": " + skip_reason)
 			continue
-		var launch := _launch_for_target(target_path, _target_flavor(strategy), _manifest_args(target))
+		var launch := _launch_for_target_on_its_host(target, target_path, _target_flavor(strategy))
 		if launch["command"] != "":
 			logger.info("Launching " + target_path + " (from butlerd's launch targets)")
 			return launch
@@ -145,12 +157,57 @@ func _reason_to_skip_target(strategy: Dictionary, target_path: String) -> String
 	return ""
 
 
+## Targets of a host with a wrapper (wine) run through it, the others
+## directly or through their runtime.
+func _launch_for_target_on_its_host(target: Dictionary, target_path: String, flavor: String) -> Dictionary:
+	var wrapper: Variant = target.get("host", {}).get("wrapper", null)
+	if wrapper is Dictionary:
+		return _launch_through_wrapper(wrapper, target_path, _manifest_args(target))
+	return _launch_for_target(target_path, flavor, _manifest_args(target))
+
+
 func _launch_for_target(target_path: String, flavor: String, extra_args: Array) -> Dictionary:
 	if RUNTIMES_BY_FLAVOR.has(flavor):
 		return _launch_with_runtime(RUNTIMES_BY_FLAVOR[flavor], target_path, extra_args)
-	if is_runnable_file(target_path):
+	if HostPlatforms.is_runnable_file(target_path):
 		return {"command": target_path, "args": extra_args}
 	return NO_LAUNCH
+
+
+## `wrapper` is butlerd's manager.Wrapper for the target's host. The target
+## only has to exist: wine runs .exe files without an execute bit.
+func _launch_through_wrapper(wrapper: Dictionary, target_path: String, extra_args: Array) -> Dictionary:
+	var wrapper_command: String = wrapper.get("wrapperBinary", "")
+	if not HostPlatforms.is_runnable_file(wrapper_command) or not FileAccess.file_exists(target_path):
+		return NO_LAUNCH
+	var cwd := target_path.get_base_dir()
+	# wine can't find the game's DLLs when given a full path to the .exe.
+	var target_arg := target_path.get_file() if wrapper.get("needRelativeTarget", false) else target_path
+	var args: Array = _string_array(wrapper.get("beforeTarget", null)) + [target_arg] + _string_array(wrapper.get("betweenTargetAndArgs", null)) + extra_args + _string_array(wrapper.get("afterArgs", null))
+	var env := _wrapper_env(wrapper_command)
+	var butler_wrapper_env: Variant = wrapper.get("env", null)
+	if butler_wrapper_env is Dictionary:
+		env.merge(butler_wrapper_env, true)
+	logger.info("Launching through " + wrapper_command + " from " + cwd + ", with " + str(env))
+	return {"command": wrapper_command, "args": args, "cwd": cwd, "env": env}
+
+
+## The environment WRAPPER_SETTINGS_BY_COMMAND sets for a wrapper program.
+func _wrapper_env(wrapper_command: String) -> Dictionary:
+	var wrapper_name := wrapper_command.get_file()
+	var settings: Dictionary = WRAPPER_SETTINGS_BY_COMMAND.get(wrapper_name, {})
+	var env: Dictionary = settings.get("env", {}).duplicate()
+	var state_dir_env: String = settings.get("state_dir_env", "")
+	if state_dir_env != "":
+		var state_dir := ProjectSettings.globalize_path("/".join([WRAPPER_STATE_DIR, wrapper_name]))
+		DirAccess.make_dir_recursive_absolute(state_dir)
+		env[state_dir_env] = state_dir
+	return env
+
+
+## butlerd sends null for empty lists.
+func _string_array(value: Variant) -> Array:
+	return value if value is Array else []
 
 
 ## dash's name for the kind of file: "linux", "love", "jar", ...
@@ -181,7 +238,7 @@ func _find_runtime(runtime_name: String) -> String:
 	var search_dirs := [user_runtime_dir()] + Array(OS.get_environment("PATH").split(":", false))
 	for dir in search_dirs:
 		var candidate_path := "/".join([dir, runtime_name])
-		if is_runnable_file(candidate_path):
+		if HostPlatforms.is_runnable_file(candidate_path):
 			return candidate_path
 	return ""
 

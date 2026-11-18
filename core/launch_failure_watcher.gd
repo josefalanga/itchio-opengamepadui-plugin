@@ -9,6 +9,7 @@ extends Node
 
 const LaunchResolver := preload("res://plugins/itch/core/launch_resolver.gd")
 const ModalDialog := preload("res://plugins/itch/core/modal_dialog.gd")
+const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
 
 const CHECK_INTERVAL_SEC := 2.0
 ## How long a game may run without a window before it counts as failed.
@@ -85,7 +86,7 @@ func _diagnose_failed_start(item: LibraryLaunchItem) -> String:
 		return "No launch command was set for this game. Reinstall it to repair the install."
 	if not FileAccess.file_exists(command):
 		return "Executable not found: " + command + ". Reinstall the game to repair the install."
-	if not LaunchResolver.is_runnable_file(command):
+	if not HostPlatforms.is_runnable_file(command):
 		return "Executable is missing the execute permission: " + command
 	var missing_libraries := _missing_shared_libraries(command)
 	if missing_libraries != "":

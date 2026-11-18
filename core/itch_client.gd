@@ -9,6 +9,7 @@ extends NodeThread
 
 const ButlerInstaller := preload("res://plugins/itch/core/butler_installer.gd")
 const DownloadStaging := preload("res://plugins/itch/core/download_staging.gd")
+const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
 
 ## Separator between an upload name and its size in the install-options
 ## dropdown, e.g. "bubble-tower-linux.zip  (31.3 MB)".
@@ -475,14 +476,27 @@ func _items_or_null(fetch_result: Dictionary) -> Variant:
 	return fetch_result.get("items", [])
 
 
-## The uploads butlerd considers compatible with this machine for a game.
-func get_compatible_uploads(game_id: int) -> Array:
-	return await _run_on_thread(_get_compatible_uploads.bind(game_id))
+## The uploads of a game that are builds for a platform this machine runs,
+## native builds first, then butlerd's order of preference.
+func get_installable_uploads(game_id: int) -> Array:
+	return await _run_on_thread(_get_installable_uploads.bind(game_id))
 
 
-func _get_compatible_uploads(game_id: int) -> Array:
+## butlerd's "compatible" also keeps uploads that aren't builds (HTML games,
+## soundtracks, source code, ...). Those are never offered.
+func _get_installable_uploads(game_id: int) -> Array:
 	var result := await _fetch("Fetch.GameUploads", {"gameId": game_id, "compatible": true})
-	return result.get("uploads", [])
+	var native_uploads := []
+	var other_platform_uploads := []
+	for upload in result.get("uploads", []):
+		if HostPlatforms.lists_native_platform(upload):
+			native_uploads.append(upload)
+		elif HostPlatforms.lists_runnable_platform(upload):
+			other_platform_uploads.append(upload)
+		else:
+			logger.info("Game " + str(game_id) + ": upload '" + str(upload.get("filename", "")) + "' (type " + str(upload.get("type", "")) + ") is not a build for " + ", ".join(HostPlatforms.runnable_platforms()) + ", not offered.")
+	logger.info("Game " + str(game_id) + ": " + str(native_uploads.size()) + " native and " + str(other_platform_uploads.size()) + " other platform upload(s) installable.")
+	return native_uploads + other_platform_uploads
 
 
 ## Every install location, the default one first so OpenGamepadUI's picker
@@ -590,9 +604,9 @@ func _install(game: Dictionary, options: Dictionary) -> bool:
 	if not installed_cave.is_empty():
 		logger.info("Game " + str(game_id) + " is already installed in cave " + str(installed_cave.get("id", "")) + ". Using that install, the picked upload and location are ignored.")
 		return true
-	var upload := await _choose_compatible_upload(game_id, options.get(UPLOAD_OPTION, ""))
+	var upload := await _choose_installable_upload(game_id, options.get(UPLOAD_OPTION, ""))
 	if upload.is_empty():
-		_report_install_failure(game, "No compatible upload found for this game.")
+		_report_install_failure(game, "This game has no download for this platform.")
 		return false
 	var queue_params := {
 		"game": game,
@@ -646,9 +660,9 @@ func _uninstall(cave_id: String) -> bool:
 
 
 ## The upload matching the user's dropdown pick, or butlerd's first
-## compatible upload when nothing was picked. {} when there's none.
-func _choose_compatible_upload(game_id: int, picked_upload_label: String) -> Dictionary:
-	var uploads := await _get_compatible_uploads(game_id)
+## installable upload when nothing was picked. {} when there's none.
+func _choose_installable_upload(game_id: int, picked_upload_label: String) -> Dictionary:
+	var uploads := await _get_installable_uploads(game_id)
 	if uploads.is_empty():
 		return {}
 	if picked_upload_label == "":
