@@ -1,3 +1,6 @@
+# Runs on GitHub Actions and on Forgejo Actions, which reads .github/workflows
+# when a repository has no .forgejo/workflows. Each step sticks to what both
+# offer, so a release is published on whichever forge runs it.
 name: Build plugin
 
 on:
@@ -20,19 +23,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install missing tools
+        run: |
+          MISSING_TOOLS=""
+          for TOOL in make git curl python3; do
+            command -v "${TOOL}" > /dev/null || MISSING_TOOLS="${MISSING_TOOLS} ${TOOL}"
+          done
+          # GitHub's runners have every tool. The Forgejo runner image is a
+          # minimal Debian that runs as root and lacks some of them.
+          if [ -n "${MISSING_TOOLS}" ]; then
+            echo "Installing:${MISSING_TOOLS}"
+            apt-get update -qq
+            apt-get install -y -qq ${MISSING_TOOLS}
+          fi
+
       - name: Install Godot
         run: |
           GODOT_ZIP="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
           RELEASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
           # Downloaded outside the checkout: the plugin export packs every file
           # under the plugin directory.
-          DOWNLOAD_DIR="${RUNNER_TEMP}/godot"
-          mkdir -p "${DOWNLOAD_DIR}"
+          DOWNLOAD_DIR="$(mktemp -d)"
           curl -sSfL -o "${DOWNLOAD_DIR}/${GODOT_ZIP}" "${RELEASE_URL}/${GODOT_ZIP}"
           curl -sSfL -o "${DOWNLOAD_DIR}/SHA512-SUMS.txt" "${RELEASE_URL}/SHA512-SUMS.txt"
           (cd "${DOWNLOAD_DIR}" && grep " ${GODOT_ZIP}$" SHA512-SUMS.txt | sha512sum -c -)
-          unzip -q -d "${DOWNLOAD_DIR}" "${DOWNLOAD_DIR}/${GODOT_ZIP}"
-          install -D -m 755 "${DOWNLOAD_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64" "${HOME}/.local/bin/godot"
+          # python3 instead of unzip, which isn't in the Forgejo runner image.
+          python3 -m zipfile -e "${DOWNLOAD_DIR}/${GODOT_ZIP}" "${DOWNLOAD_DIR}"
+          mkdir -p "${HOME}/.local/bin"
+          mv "${DOWNLOAD_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64" "${HOME}/.local/bin/godot"
+          chmod +x "${HOME}/.local/bin/godot"
+          rm -rf "${DOWNLOAD_DIR}"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
 
       - name: Build
@@ -40,27 +60,47 @@ jobs:
           GODOT: godot
         run: make dist
 
-      - name: Read plugin id
-        id: plugin
-        run: echo "id=$(jq -r '."plugin.id"' plugin.json)" >> "${GITHUB_OUTPUT}"
-
-      - name: Upload build
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.plugin.outputs.id }}
-          path: |
-            dist/${{ steps.plugin.outputs.id }}.zip
-            dist/${{ steps.plugin.outputs.id }}.zip.sha256.txt
-          if-no-files-found: error
-
       - name: Create release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_TOKEN: ${{ github.token }}
-          PLUGIN_ID: ${{ steps.plugin.outputs.id }}
+          RELEASE_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --verify-tag \
-            "dist/${PLUGIN_ID}.zip" \
-            "dist/${PLUGIN_ID}.zip.sha256.txt"
+          TAG="${GITHUB_REF_NAME}"
+          PLUGIN_ID=$(python3 -c "import json; print(json.load(open('plugin.json'))['plugin.id'])")
+          # GitHub serves its API on its own host; Forgejo serves it under /api/v1.
+          API_URL="${GITHUB_API_URL:-${GITHUB_SERVER_URL}/api/v1}"
+          RESPONSE_FILE="$(mktemp)"
+
+          # Report the status code and the answer when a call fails, or devices
+          # silently stay on the previous release.
+          HTTP_STATUS=$(curl -sS -o "${RESPONSE_FILE}" -w "%{http_code}" -X POST \
+            "${API_URL}/repos/${GITHUB_REPOSITORY}/releases" \
+            -H "Authorization: token ${RELEASE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\"}")
+          if [ "${HTTP_STATUS}" != "201" ]; then
+            echo "Release creation for ${TAG} failed with HTTP ${HTTP_STATUS}:"
+            cat "${RESPONSE_FILE}"
+            exit 1
+          fi
+          RELEASE_ID=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['id'])" "${RESPONSE_FILE}")
+          # GitHub takes uploads on a separate host and names it in upload_url,
+          # a URL template ending in {?name,label}. Forgejo takes them on its API.
+          ASSET_UPLOAD_URL=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('upload_url') or '')" "${RESPONSE_FILE}")
+          ASSET_UPLOAD_URL="${ASSET_UPLOAD_URL%%\{*}"
+          ASSET_UPLOAD_URL="${ASSET_UPLOAD_URL:-${API_URL}/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets}"
+
+          for ASSET_FILE in "dist/${PLUGIN_ID}.zip" "dist/${PLUGIN_ID}.zip.sha256.txt"; do
+            ASSET_NAME=$(basename "${ASSET_FILE}")
+            HTTP_STATUS=$(curl -sS -o "${RESPONSE_FILE}" -w "%{http_code}" -X POST \
+              "${ASSET_UPLOAD_URL}?name=${ASSET_NAME}" \
+              -H "Authorization: token ${RELEASE_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@${ASSET_FILE}")
+            if [ "${HTTP_STATUS}" != "201" ]; then
+              echo "Asset upload of ${ASSET_NAME} failed with HTTP ${HTTP_STATUS}:"
+              cat "${RESPONSE_FILE}"
+              exit 1
+            fi
+            echo "Uploaded ${ASSET_NAME} to release ${TAG}"
+          done
