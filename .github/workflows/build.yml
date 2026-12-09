@@ -1,0 +1,66 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [trunk]
+    tags: ["v*"]
+  pull_request:
+    branches: [trunk]
+
+env:
+  GODOT_VERSION: 4.4.1-stable
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # Publishing the release of a tag build writes to the repository.
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Godot
+        run: |
+          GODOT_ZIP="Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          RELEASE_URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
+          # Downloaded outside the checkout: the plugin export packs every file
+          # under the plugin directory.
+          DOWNLOAD_DIR="${RUNNER_TEMP}/godot"
+          mkdir -p "${DOWNLOAD_DIR}"
+          curl -sSfL -o "${DOWNLOAD_DIR}/${GODOT_ZIP}" "${RELEASE_URL}/${GODOT_ZIP}"
+          curl -sSfL -o "${DOWNLOAD_DIR}/SHA512-SUMS.txt" "${RELEASE_URL}/SHA512-SUMS.txt"
+          (cd "${DOWNLOAD_DIR}" && grep " ${GODOT_ZIP}$" SHA512-SUMS.txt | sha512sum -c -)
+          unzip -q -d "${DOWNLOAD_DIR}" "${DOWNLOAD_DIR}/${GODOT_ZIP}"
+          install -D -m 755 "${DOWNLOAD_DIR}/Godot_v${GODOT_VERSION}_linux.x86_64" "${HOME}/.local/bin/godot"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Build
+        env:
+          GODOT: godot
+        run: make dist
+
+      - name: Read plugin id
+        id: plugin
+        run: echo "id=$(jq -r '."plugin.id"' plugin.json)" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.plugin.outputs.id }}
+          path: |
+            dist/${{ steps.plugin.outputs.id }}.zip
+            dist/${{ steps.plugin.outputs.id }}.zip.sha256.txt
+          if-no-files-found: error
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN_ID: ${{ steps.plugin.outputs.id }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --verify-tag \
+            "dist/${PLUGIN_ID}.zip" \
+            "dist/${PLUGIN_ID}.zip.sha256.txt"
