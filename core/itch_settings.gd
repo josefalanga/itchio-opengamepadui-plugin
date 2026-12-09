@@ -44,6 +44,7 @@ var _is_login_in_progress := false
 @onready var library_section := $%LibrarySection as VBoxContainer
 @onready var filter_unsupported_toggle := $%FilterUnsupported as Toggle
 @onready var show_purchases_toggle := $%ShowPurchases as Toggle
+@onready var offer_windows_builds_toggle := $%OfferWindowsBuilds as Toggle
 @onready var collections_container := $%CollectionsContainer as VBoxContainer
 
 
@@ -64,6 +65,7 @@ func _load_saved_settings() -> void:
 	username_input.text = _get_setting(SettingsKeys.USERNAME, "")
 	filter_unsupported_toggle.button_pressed = _get_setting(SettingsKeys.FILTER_UNSUPPORTED, true)
 	show_purchases_toggle.button_pressed = _get_setting(SettingsKeys.SHOW_PURCHASES, true)
+	offer_windows_builds_toggle.button_pressed = _get_setting(SettingsKeys.OFFER_WINDOWS_BUILDS, true)
 
 
 func _connect_signals() -> void:
@@ -77,6 +79,7 @@ func _connect_signals() -> void:
 	login_method_dropdown.item_selected.connect(_on_login_method_dropdown_item_selected)
 	filter_unsupported_toggle.toggled.connect(_on_filter_unsupported_toggle_toggled)
 	show_purchases_toggle.toggled.connect(_on_show_purchases_toggle_toggled)
+	offer_windows_builds_toggle.toggled.connect(_on_offer_windows_builds_toggle_toggled)
 
 
 #region Account state
@@ -238,6 +241,11 @@ func _on_filter_unsupported_toggle_toggled(pressed: bool) -> void:
 
 func _on_show_purchases_toggle_toggled(pressed: bool) -> void:
 	_set_setting(SettingsKeys.SHOW_PURCHASES, pressed)
+
+
+## The library installs umu when this is turned on.
+func _on_offer_windows_builds_toggle_toggled(pressed: bool) -> void:
+	_set_setting(SettingsKeys.OFFER_WINDOWS_BUILDS, pressed)
 
 
 func _build_collection_toggles() -> void:

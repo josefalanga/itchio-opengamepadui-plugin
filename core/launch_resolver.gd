@@ -8,12 +8,15 @@ extends RefCounted
 ## aren't the game itself are skipped. When nothing usable is left, the largest
 ## executable in the install folder is used.
 ##
-## Targets for another platform (Windows builds through wine) come with the
-## wrapper program butlerd found for them, and are started through it the way
-## butlerd's own launcher does (endpoints/launch/launchers/native).
+## Windows builds run through the preferred Windows runner installed here
+## (umu, else wine, see WindowsRunners). butlerd lists Windows targets only
+## when it found a runner itself, and which runners it looks for depends on
+## the butler version, so Windows executables are also looked for in the
+## folder scan.
 
 const ItchClient := preload("res://plugins/itch/core/itch_client.gd")
-const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
+const ProgramSearch := preload("res://plugins/itch/core/program_search.gd")
+const WindowsRunners := preload("res://plugins/itch/core/windows_runners.gd")
 
 const NATIVE_STRATEGY := "native"
 ## Programs that run a game file, by dash's name for the kind of file.
@@ -25,24 +28,15 @@ const RUNTIMES_BY_FLAVOR := {
 ## Game files the folder scan looks for when there's no executable, and the
 ## flavor dash would give them.
 const RUNTIME_FLAVOR_BY_EXTENSION := {"love": "love", "jar": "jar"}
-## Settings for the wrapper programs butlerd runs other platforms' builds
-## with, by program name, so games start without asking anything:
-## - `env`: extra environment. wine's Mono and Gecko installers would ask
-##   for confirmation while a new prefix is created.
-## - `state_dir_env`: the variable naming the folder the wrapper keeps its
-##   state in. It gets a folder of its own under WRAPPER_STATE_DIR, so the
-##   user's own setup (~/.wine) is never touched.
-const WRAPPER_SETTINGS_BY_COMMAND := {
-	"wine": {"env": {"WINEDLLOVERRIDES": "mscoree,mshtml="}, "state_dir_env": "WINEPREFIX"},
-}
-## Next to butler.db, because OpenGamepadUI trashes the plugin directory on
-## every plugin update.
-const WRAPPER_STATE_DIR := "user://butler/wrappers"
 ## How deep into the install folder the fallback scan looks.
 const MAX_SCAN_DEPTH := 4
 ## How files Linux runs directly begin: ELF binaries and scripts. Installs
 ## can also hold macOS or Windows binaries with the execute bit set.
 const LINUX_EXECUTABLE_SIGNATURES: Array[String] = ["\u007fELF", "#!"]
+## Windows executables begin with "MZ", and the folder scan finds them by
+## this extension (any case).
+const WINDOWS_EXECUTABLE_SIGNATURE := "MZ"
+const WINDOWS_EXECUTABLE_EXTENSION := "exe"
 const SIGNATURE_LENGTH_BYTES := 4
 const BUTLER_METADATA_DIR := "/.itch/"
 ## Not the game itself: shared libraries, Windows binaries, Unity debug stubs,
@@ -50,11 +44,18 @@ const BUTLER_METADATA_DIR := "/.itch/"
 const NOT_GAME_BINARY_SUFFIXES: Array[String] = [
 	".so", ".debug", ".dll", "unity default resources", "unity_builtin_extra",
 ]
-## Users drop missing shared libraries (libvlc.so.5, ...) and runtimes (love,
-## java) here. Both live in OpenGamepadUI's data dir, so they survive plugin
-## updates.
+## Not the game either, by how their lowercased file name begins: crash
+## reporters, installers and uninstallers that ship next to Windows games.
+## UnityCrashHandler64.exe is often larger than the game's own .exe.
+const NOT_GAME_EXECUTABLE_NAME_PREFIXES: Array[String] = [
+	"unitycrashhandler", "crashpad_handler", "unins", "vc_redist", "vcredist", "dxsetup", "dxwebsetup", "ue4prereqsetup",
+]
+## Users drop missing shared libraries (libvlc.so.5, ...) here. It lives in
+## OpenGamepadUI's data dir, so it survives plugin updates.
 const USER_LIBRARY_DIR := ".local/share/opengamepadui/lib"
-const USER_RUNTIME_DIR := ".local/share/opengamepadui/libexec"
+## Where a launch item records the Windows runner it starts through, "" for
+## games that start without one.
+const WINDOWS_RUNNER_METADATA_KEY := "windows_runner"
 const NO_LAUNCH := {"command": "", "args": []}
 
 var itch: ItchClient
@@ -70,10 +71,6 @@ static func user_library_dir() -> String:
 	return "/".join([OS.get_environment("HOME"), USER_LIBRARY_DIR])
 
 
-static func user_runtime_dir() -> String:
-	return "/".join([OS.get_environment("HOME"), USER_RUNTIME_DIR])
-
-
 ## The program names in RUNTIMES_BY_FLAVOR, e.g. "java".
 static func runtime_commands() -> Array[String]:
 	var commands: Array[String] = []
@@ -83,27 +80,41 @@ static func runtime_commands() -> Array[String]:
 
 
 ## Configures a launch item to run the game installed in a butlerd cave.
+## The environment is replaced, not merged: a game that moved from wine to
+## umu must not keep wine's settings.
 func apply_to_item(item: LibraryLaunchItem, cave: Dictionary) -> void:
 	var install_folder: String = cave.get("installInfo", {}).get("installFolder", "")
-	var launch := await resolve(cave.get("id", ""), install_folder)
+	var game_id := int(cave.get("game", {}).get("id", 0))
+	var launch := await resolve(cave.get("id", ""), install_folder, game_id)
 	item.cwd = launch.get("cwd", install_folder)
 	item.command = launch["command"]
 	item.args = launch["args"]
-	item.env.merge(launch.get("env", {}), true)
+	item.env = launch.get("env", {}).duplicate()
+	item.metadata[WINDOWS_RUNNER_METADATA_KEY] = launch.get(WINDOWS_RUNNER_METADATA_KEY, "")
 	apply_user_library_path(item)
 
 
 ## Returns {"command": String, "args": Array}, with an empty command when
-## nothing launchable was found. Launches through a wrapper also carry the
-## "cwd" and "env" they need.
-func resolve(cave_id: String, install_folder: String) -> Dictionary:
+## nothing launchable was found. Launches through a Windows runner also
+## carry the "cwd" and "env" they need, and the runner's name under
+## WINDOWS_RUNNER_METADATA_KEY.
+func resolve(cave_id: String, install_folder: String, game_id: int) -> Dictionary:
 	if install_folder == "":
 		return NO_LAUNCH
+	var windows_runner := WindowsRunners.find_preferred()
+	_log_windows_runner(windows_runner)
 	var targets: Variant = await itch.get_launch_targets(cave_id)
-	var launch := launch_from_targets(targets if targets is Array else [])
+	var launch := launch_from_targets(targets if targets is Array else [], windows_runner, game_id)
 	if launch["command"] == "":
-		launch = launch_from_folder_scan(install_folder)
+		launch = launch_from_folder_scan(install_folder, windows_runner, game_id)
 	return launch
+
+
+func _log_windows_runner(windows_runner: Dictionary) -> void:
+	if windows_runner.is_empty():
+		logger.debug("No Windows runner installed. Looked in: " + ", ".join(ProgramSearch.search_dirs()))
+	else:
+		logger.debug("Windows builds run through " + windows_runner["label"] + " at " + windows_runner["path"])
 
 
 ## Adds the user library dir to the item's LD_LIBRARY_PATH, when it exists.
@@ -118,15 +129,17 @@ func apply_user_library_path(item: LibraryLaunchItem) -> void:
 
 
 ## The first of butlerd's launch targets that runs on this machine.
-func launch_from_targets(targets: Array) -> Dictionary:
+## `windows_runner` is WindowsRunners.find_preferred()'s, {} for none.
+func launch_from_targets(targets: Array, windows_runner: Dictionary, game_id: int) -> Dictionary:
 	for target in targets:
 		var strategy: Dictionary = target.get("strategy", {})
 		var target_path: String = strategy.get("fullTargetPath", "")
-		var skip_reason := _reason_to_skip_target(strategy, target_path)
+		var flavor := _target_flavor(strategy)
+		var skip_reason := _reason_to_skip_target(strategy, target_path, flavor, windows_runner)
 		if skip_reason != "":
 			logger.info("Skipping launch target " + target_path + ": " + skip_reason)
 			continue
-		var launch := _launch_for_target_on_its_host(target, target_path, _target_flavor(strategy))
+		var launch := _launch_for_target(target_path, flavor, _manifest_args(target), windows_runner, game_id)
 		if launch["command"] != "":
 			logger.info("Launching " + target_path + " (from butlerd's launch targets)")
 			return launch
@@ -134,80 +147,57 @@ func launch_from_targets(targets: Array) -> Dictionary:
 	return NO_LAUNCH
 
 
-func launch_from_folder_scan(install_folder: String) -> Dictionary:
+## Native executables first, then game files a runtime runs, then Windows
+## executables when a Windows runner is installed.
+func launch_from_folder_scan(install_folder: String, windows_runner: Dictionary, game_id: int) -> Dictionary:
 	for path in _find_files_largest_first(install_folder, ["-executable"]):
-		if _looks_like_game_binary(path) and _is_linux_executable(path):
+		if _looks_like_game_binary(path) and _file_begins_with_any(path, LINUX_EXECUTABLE_SIGNATURES):
 			logger.info("Launching " + path + " (the largest executable in the install folder)")
 			return {"command": path, "args": []}
 	for path in _find_files_largest_first(install_folder, _runtime_game_file_filters()):
 		if not path.contains(BUTLER_METADATA_DIR):
 			logger.info("Found the game file " + path + " in the install folder")
-			return _launch_for_target(path, RUNTIME_FLAVOR_BY_EXTENSION.get(path.get_extension(), ""), [])
+			return _launch_for_target(path, RUNTIME_FLAVOR_BY_EXTENSION.get(path.get_extension(), ""), [], windows_runner, game_id)
+	if not windows_runner.is_empty():
+		for path in _find_files_largest_first(install_folder, ["-iname", "*." + WINDOWS_EXECUTABLE_EXTENSION]):
+			if _looks_like_game_binary(path) and _file_begins_with_any(path, [WINDOWS_EXECUTABLE_SIGNATURE]):
+				logger.info("Found the Windows executable " + path + " in the install folder (the largest one)")
+				return _launch_through_windows_runner(windows_runner, path, [], game_id)
 	logger.warn("Nothing launchable found in " + install_folder)
 	return NO_LAUNCH
 
 
 ## "" when the target can be tried.
-func _reason_to_skip_target(strategy: Dictionary, target_path: String) -> String:
+func _reason_to_skip_target(strategy: Dictionary, target_path: String, flavor: String, windows_runner: Dictionary) -> String:
 	var strategy_name: String = strategy.get("strategy", "")
 	if strategy_name != NATIVE_STRATEGY:
 		return "its launch strategy is '" + strategy_name + "', and only native games can be launched"
 	if not _looks_like_game_binary(target_path):
-		return "it isn't the game itself (debug stub, shared library or butler metadata)"
+		return "it isn't the game itself (debug stub, crash handler, installer, shared library or butler metadata)"
+	if flavor == WindowsRunners.WINDOWS_EXECUTABLE_FLAVOR and windows_runner.is_empty():
+		return "it's a Windows executable, and no Windows runner (umu-run, wine) is installed"
 	return ""
 
 
-## Targets of a host with a wrapper (wine) run through it, the others
-## directly or through their runtime.
-func _launch_for_target_on_its_host(target: Dictionary, target_path: String, flavor: String) -> Dictionary:
-	var wrapper: Variant = target.get("host", {}).get("wrapper", null)
-	if wrapper is Dictionary:
-		return _launch_through_wrapper(wrapper, target_path, _manifest_args(target))
-	return _launch_for_target(target_path, flavor, _manifest_args(target))
-
-
-func _launch_for_target(target_path: String, flavor: String, extra_args: Array) -> Dictionary:
+func _launch_for_target(target_path: String, flavor: String, extra_args: Array, windows_runner: Dictionary, game_id: int) -> Dictionary:
 	if RUNTIMES_BY_FLAVOR.has(flavor):
 		return _launch_with_runtime(RUNTIMES_BY_FLAVOR[flavor], target_path, extra_args)
-	if HostPlatforms.is_runnable_file(target_path):
+	if flavor == WindowsRunners.WINDOWS_EXECUTABLE_FLAVOR:
+		return _launch_through_windows_runner(windows_runner, target_path, extra_args, game_id)
+	if ProgramSearch.is_runnable_file(target_path):
 		return {"command": target_path, "args": extra_args}
 	return NO_LAUNCH
 
 
-## `wrapper` is butlerd's manager.Wrapper for the target's host. The target
-## only has to exist: wine runs .exe files without an execute bit.
-func _launch_through_wrapper(wrapper: Dictionary, target_path: String, extra_args: Array) -> Dictionary:
-	var wrapper_command: String = wrapper.get("wrapperBinary", "")
-	if not HostPlatforms.is_runnable_file(wrapper_command) or not FileAccess.file_exists(target_path):
+## The target only has to exist: runners start .exe files without an
+## execute bit.
+func _launch_through_windows_runner(windows_runner: Dictionary, target_path: String, extra_args: Array, game_id: int) -> Dictionary:
+	if windows_runner.is_empty() or not FileAccess.file_exists(target_path):
 		return NO_LAUNCH
-	var cwd := target_path.get_base_dir()
-	# wine can't find the game's DLLs when given a full path to the .exe.
-	var target_arg := target_path.get_file() if wrapper.get("needRelativeTarget", false) else target_path
-	var args: Array = _string_array(wrapper.get("beforeTarget", null)) + [target_arg] + _string_array(wrapper.get("betweenTargetAndArgs", null)) + extra_args + _string_array(wrapper.get("afterArgs", null))
-	var env := _wrapper_env(wrapper_command)
-	var butler_wrapper_env: Variant = wrapper.get("env", null)
-	if butler_wrapper_env is Dictionary:
-		env.merge(butler_wrapper_env, true)
-	logger.info("Launching through " + wrapper_command + " from " + cwd + ", with " + str(env))
-	return {"command": wrapper_command, "args": args, "cwd": cwd, "env": env}
-
-
-## The environment WRAPPER_SETTINGS_BY_COMMAND sets for a wrapper program.
-func _wrapper_env(wrapper_command: String) -> Dictionary:
-	var wrapper_name := wrapper_command.get_file()
-	var settings: Dictionary = WRAPPER_SETTINGS_BY_COMMAND.get(wrapper_name, {})
-	var env: Dictionary = settings.get("env", {}).duplicate()
-	var state_dir_env: String = settings.get("state_dir_env", "")
-	if state_dir_env != "":
-		var state_dir := ProjectSettings.globalize_path("/".join([WRAPPER_STATE_DIR, wrapper_name]))
-		DirAccess.make_dir_recursive_absolute(state_dir)
-		env[state_dir_env] = state_dir
-	return env
-
-
-## butlerd sends null for empty lists.
-func _string_array(value: Variant) -> Array:
-	return value if value is Array else []
+	var launch := WindowsRunners.launch_through(windows_runner, target_path, extra_args, game_id)
+	launch[WINDOWS_RUNNER_METADATA_KEY] = windows_runner["name"]
+	logger.info("Launching through " + windows_runner["label"] + ": " + launch["command"] + " " + str(launch["args"]) + ", from " + launch["cwd"] + ", with " + str(launch["env"]))
+	return launch
 
 
 ## dash's name for the kind of file: "linux", "love", "jar", ...
@@ -226,21 +216,11 @@ func _manifest_args(target: Dictionary) -> Array:
 ## `runtime` is one of RUNTIMES_BY_FLAVOR.
 func _launch_with_runtime(runtime: Dictionary, game_file: String, extra_args: Array) -> Dictionary:
 	var runtime_command: String = runtime["command"]
-	var runtime_path := _find_runtime(runtime_command)
+	var runtime_path := ProgramSearch.find_program(runtime_command)
 	if runtime_path == "":
-		logger.warn("This is a " + runtime["label"] + " game, but no '" + runtime_command + "' runtime was found. Drop one into " + user_runtime_dir())
+		logger.warn("This is a " + runtime["label"] + " game, but no '" + runtime_command + "' runtime was found. Drop one into " + ProgramSearch.user_runtime_dir())
 		return NO_LAUNCH
 	return {"command": runtime_path, "args": runtime["args_before_file"] + [game_file] + extra_args}
-
-
-## Looks in the user runtime dir first, then PATH.
-func _find_runtime(runtime_name: String) -> String:
-	var search_dirs := [user_runtime_dir()] + Array(OS.get_environment("PATH").split(":", false))
-	for dir in search_dirs:
-		var candidate_path := "/".join([dir, runtime_name])
-		if HostPlatforms.is_runnable_file(candidate_path):
-			return candidate_path
-	return ""
 
 
 func _looks_like_game_binary(path: String) -> bool:
@@ -249,15 +229,19 @@ func _looks_like_game_binary(path: String) -> bool:
 	for suffix in NOT_GAME_BINARY_SUFFIXES:
 		if path.ends_with(suffix):
 			return false
+	var file_name := path.get_file().to_lower()
+	for name_prefix in NOT_GAME_EXECUTABLE_NAME_PREFIXES:
+		if file_name.begins_with(name_prefix):
+			return false
 	return true
 
 
-func _is_linux_executable(path: String) -> bool:
+func _file_begins_with_any(path: String, signatures: Array) -> bool:
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return false
 	var file_start := file.get_buffer(SIGNATURE_LENGTH_BYTES).get_string_from_ascii()
-	for signature in LINUX_EXECUTABLE_SIGNATURES:
+	for signature in signatures:
 		if file_start.begins_with(signature):
 			return true
 	return false

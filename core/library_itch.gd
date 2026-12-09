@@ -11,6 +11,9 @@ const LaunchFailureWatcher := preload("res://plugins/itch/core/launch_failure_wa
 const UpdateTracker := preload("res://plugins/itch/core/update_tracker.gd")
 const LaunchMenuUpdateButton := preload("res://plugins/itch/core/launch_menu_update_button.gd")
 const ModalDialog := preload("res://plugins/itch/core/modal_dialog.gd")
+const UmuInstaller := preload("res://plugins/itch/core/umu_installer.gd")
+const WindowsRunners := preload("res://plugins/itch/core/windows_runners.gd")
+const WindowsLaunchNotice := preload("res://plugins/itch/core/windows_launch_notice.gd")
 
 const APPS_CACHE_FILE := "apps.json"
 ## itch.io also hosts tools, assets, soundtracks, comics, ...
@@ -25,13 +28,17 @@ const CAVES_RETRY_ATTEMPTS := 10
 const CAVES_RETRY_INTERVAL_SEC := 0.5
 ## Settings that change which games the library shows.
 const LIBRARY_CONTENT_SETTINGS: Array[String] = [
-	SettingsKeys.FILTER_UNSUPPORTED, SettingsKeys.SHOW_PURCHASES, SettingsKeys.HIDDEN_COLLECTIONS,
+	SettingsKeys.FILTER_UNSUPPORTED, SettingsKeys.SHOW_PURCHASES, SettingsKeys.HIDDEN_COLLECTIONS, SettingsKeys.OFFER_WINDOWS_BUILDS,
 ]
+## Added to the install-options label of a Windows build, after the runner's
+## label, e.g. "game-win.zip  (31.3 MB) · Windows, through umu (Proton)".
+const WINDOWS_UPLOAD_LABEL_PREFIX := " · Windows, through "
 
 var settings_manager := load("res://core/global/settings_manager.tres") as SettingsManager
 var launch_resolver: LaunchResolver
 var update_tracker := UpdateTracker.new()
 var update_button := LaunchMenuUpdateButton.new()
+var umu_installer := UmuInstaller.new()
 
 @onready var itch: ItchClient = get_tree().get_first_node_in_group("itch_client")
 
@@ -70,6 +77,19 @@ func _add_helper_nodes() -> void:
 	update_button.library = self
 	update_button.update_check_requested.connect(_on_update_button_update_check_requested)
 	add_child(update_button)
+	var windows_launch_notice := WindowsLaunchNotice.new()
+	windows_launch_notice.library_id = library_id
+	add_child(windows_launch_notice)
+	umu_installer.installed.connect(_on_umu_installer_installed)
+	add_child(umu_installer)
+	_install_umu_when_windows_builds_are_offered()
+
+
+## Runs in the background: the library shows native games meanwhile, and
+## syncs again once umu is installed.
+func _install_umu_when_windows_builds_are_offered() -> void:
+	if settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.OFFER_WINDOWS_BUILDS, true):
+		umu_installer.ensure_umu()
 
 
 #region Library contract
@@ -100,18 +120,17 @@ func get_available_install_locations(_item: LibraryLaunchItem = null) -> Array[L
 
 ## Lets the user pick the upload to install when a game has several builds
 ## that run here (32 and 64 bit, demo and full version, Windows through
-## wine, ...).
+## umu, ...). Windows builds say what they'd run through.
 func get_install_options(item: LibraryLaunchItem) -> Array[Library.InstallOption]:
 	var game_id := int(_game_of(item).get("id", 0))
 	if item.installed or game_id == 0:
 		return []
+	var windows_runner := WindowsRunners.find_preferred()
 	var upload_labels := []
 	for upload in await itch.get_installable_uploads(game_id):
-		var upload_name: String = upload.get("displayName", "")
-		if upload_name == "":
-			upload_name = upload.get("filename", "")
-		if upload_name != "":
-			upload_labels.append(upload_name + ItchClient.UPLOAD_SIZE_SEPARATOR + _format_size(int(upload.get("size", 0))) + ")")
+		var upload_label := _upload_label(upload, windows_runner)
+		if upload_label != "":
+			upload_labels.append(upload_label)
 	if upload_labels.size() <= 1:
 		return []
 	var upload_option := Library.InstallOption.new()
@@ -121,6 +140,21 @@ func get_install_options(item: LibraryLaunchItem) -> Array[Library.InstallOption
 	upload_option.value_type = TYPE_STRING
 	upload_option.values = upload_labels
 	return [upload_option]
+
+
+## "" for uploads without a name. Labels are matched back to uploads by
+## ItchClient.upload_matches_label, which only reads up to the size.
+func _upload_label(upload: Dictionary, windows_runner: Dictionary) -> String:
+	var upload_name: String = upload.get("displayName", "")
+	if upload_name == "":
+		upload_name = upload.get("filename", "")
+	if upload_name == "":
+		return ""
+	var upload_label := upload_name + ItchClient.UPLOAD_SIZE_SEPARATOR + _format_size(int(upload.get("size", 0))) + ")"
+	var is_windows_only := not HostPlatforms.lists_native_platform(upload) and HostPlatforms.lists_platform(upload, HostPlatforms.WINDOWS_PLATFORM)
+	if is_windows_only and not windows_runner.is_empty():
+		upload_label += WINDOWS_UPLOAD_LABEL_PREFIX + windows_runner["label"]
+	return upload_label
 
 
 func install_to(item: LibraryLaunchItem, location: Library.InstallLocation = null, options: Dictionary = {}) -> void:
@@ -189,6 +223,8 @@ func _on_itch_logged_in(status: ItchClient.LOGIN_STATUS, _profile: Dictionary) -
 
 
 func _on_settings_manager_setting_changed(section: String, key: String, _value: Variant) -> void:
+	if section == SettingsKeys.SECTION and key == SettingsKeys.OFFER_WINDOWS_BUILDS:
+		_install_umu_when_windows_builds_are_offered()
 	if section == SettingsKeys.SECTION and key in LIBRARY_CONTENT_SETTINGS:
 		logger.info("The '" + key + "' setting changed. Refreshing the itch.io library.")
 		_request_library_sync()
@@ -201,6 +237,11 @@ func _on_itch_install_progressed(progress: float) -> void:
 
 func _on_itch_install_failed(game_title: String, message: String) -> void:
 	ModalDialog.show_message(get_tree(), "Failed to install: " + game_title + "\n\n" + message, logger)
+
+
+func _on_umu_installer_installed() -> void:
+	logger.info("umu-run was installed. Refreshing the itch.io library to offer Windows builds.")
+	_request_library_sync()
 
 
 func _on_update_button_update_check_requested(item: LibraryLaunchItem) -> void:
@@ -257,13 +298,14 @@ func _save_items_to_cache(items: Array[LibraryLaunchItem]) -> void:
 
 
 func _items_available_on_this_platform(items: Array[LibraryLaunchItem]) -> Array[LibraryLaunchItem]:
+	var offered_platforms := HostPlatforms.offered_platforms()
 	var available_items: Array[LibraryLaunchItem] = []
 	for item in items:
-		if _available_on_this_platform(_game_of(item), item.installed):
+		if _available_on_this_platform(_game_of(item), item.installed, offered_platforms):
 			available_items.append(item)
 	var hidden_count := items.size() - available_items.size()
 	if hidden_count > 0:
-		logger.info(str(hidden_count) + " itch.io game(s) hidden: not available on this platform.")
+		logger.info(str(hidden_count) + " itch.io game(s) hidden: no build for " + ", ".join(offered_platforms) + ".")
 	return available_items
 
 
@@ -432,12 +474,12 @@ func _build_launch_item(game: Dictionary, cave: Dictionary) -> LibraryLaunchItem
 
 
 ## Installed games always show: they run here whatever platforms itch.io
-## lists. Games without a build that runs here (HTML5 only, Windows only
-## without wine, ...) hide while filtering.
-func _available_on_this_platform(game: Dictionary, installed: bool) -> bool:
+## lists. Games without a build for `offered_platforms` (HTML5 only, Windows
+## only without a Windows runner, ...) hide while filtering.
+func _available_on_this_platform(game: Dictionary, installed: bool, offered_platforms: Array[String]) -> bool:
 	if installed or not settings_manager.get_value(SettingsKeys.SECTION, SettingsKeys.FILTER_UNSUPPORTED, true):
 		return true
-	return HostPlatforms.lists_runnable_platform(game)
+	return HostPlatforms.lists_any_platform(game, offered_platforms)
 
 #endregion
 

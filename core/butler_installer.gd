@@ -10,17 +10,21 @@ const BUTLER_DIR := "user://butler"
 ## Where older plugin builds kept butler, before it moved to BUTLER_DIR.
 const LEGACY_BUTLER_DIR := "user://plugins/itch/assets/butler"
 const BUTLER_FILES: Array[String] = ["butler", "7z.so", "libc7zip.so"]
-const HTTP_OK := 200
-const HTTP_REDIRECT_CODES: Array[int] = [301, 302, 303, 307, 308]
-const LOCATION_HEADER_PREFIX := "location:"
-const MAX_REDIRECTS := 5
 ## butlerd starts after this check, and the library waits for butlerd, so a
 ## stalled network can't hold them up longer than this.
 const VERSION_CHECK_TIMEOUT_SEC := 10.0
 ## The butler archive is about 20 MB. No limit: a slow download still finishes.
 const NO_TIMEOUT_SEC := 0.0
 
+const HttpDownloader := preload("res://plugins/itch/core/http_downloader.gd")
+
 var logger := Log.get_logger("ButlerInstaller", Log.LEVEL.INFO)
+var _downloader := HttpDownloader.new()
+
+
+func _ready() -> void:
+	_downloader.logger = logger
+	add_child(_downloader)
 
 
 static func butler_dir_path() -> String:
@@ -79,7 +83,7 @@ func _broth_platform_name() -> String:
 ## reached, so callers can tell "unknown" apart from "current".
 func _fetch_latest_butler_version() -> String:
 	var latest_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), "LATEST"])
-	var body := await _download(latest_url, VERSION_CHECK_TIMEOUT_SEC)
+	var body := await _downloader.download(latest_url, VERSION_CHECK_TIMEOUT_SEC)
 	return body.get_string_from_utf8().strip_edges()
 
 
@@ -105,7 +109,7 @@ func _butler_is_outdated(butler_bin: String, latest_version: String) -> bool:
 
 func _install_butler(version: String) -> bool:
 	var archive_url := "/".join([BROTH_BASE_URL, _broth_platform_name(), version, "archive", "default"])
-	var archive := await _download(archive_url, NO_TIMEOUT_SEC)
+	var archive := await _downloader.download(archive_url, NO_TIMEOUT_SEC)
 	if archive.is_empty():
 		return false
 	var target_dir := butler_dir_path()
@@ -124,48 +128,3 @@ func _install_butler(version: String) -> bool:
 	OS.execute("chmod", ["+x", "/".join([target_dir, "butler"])])
 	logger.info("Installed butler " + version)
 	return true
-
-
-## Returns the response body, or an empty array when the request failed.
-## Godot's HTTPRequest doesn't follow the 307 redirect broth answers archive
-## downloads with, so redirects are followed here.
-func _download(url: String, timeout_sec: float) -> PackedByteArray:
-	var current_url := url
-	for redirect_count in MAX_REDIRECTS + 1:
-		var response := await _http_get(current_url, timeout_sec)
-		var result: int = response[0]
-		var response_code: int = response[1]
-		if result == HTTPRequest.RESULT_SUCCESS and response_code == HTTP_OK:
-			return response[3]
-		var redirect_url := _redirect_location(response)
-		if redirect_url == "":
-			logger.error("Download of " + current_url + " failed (result " + str(result) + ", HTTP " + str(response_code) + ")")
-			return PackedByteArray()
-		logger.info("Download of " + url + " redirected (HTTP " + str(response_code) + ")")
-		current_url = redirect_url
-	logger.error("Download of " + url + " failed: more than " + str(MAX_REDIRECTS) + " redirects")
-	return PackedByteArray()
-
-
-## [result, response_code, headers, body], like HTTPRequest.request_completed.
-func _http_get(url: String, timeout_sec: float) -> Array:
-	var http := HTTPRequest.new()
-	http.timeout = timeout_sec
-	add_child(http)
-	var response: Array = [HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray()]
-	if http.request(url) == OK:
-		response = await http.request_completed
-	else:
-		logger.error("Unable to request " + url)
-	http.queue_free()
-	return response
-
-
-## The Location of a redirect response, or "" for any other response.
-func _redirect_location(response: Array) -> String:
-	if response[0] != HTTPRequest.RESULT_SUCCESS or not int(response[1]) in HTTP_REDIRECT_CODES:
-		return ""
-	for header in response[2]:
-		if header.to_lower().begins_with(LOCATION_HEADER_PREFIX):
-			return header.substr(LOCATION_HEADER_PREFIX.length()).strip_edges()
-	return ""

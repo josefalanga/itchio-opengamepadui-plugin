@@ -18,11 +18,39 @@ authentication. Use an API key for those.
 ## Which games can be installed
 
 Only builds for your system are offered: Linux builds on Linux, and so on.
-With `wine` on `PATH`, Windows builds are offered too, after the native ones.
-They run through wine in their own prefix
-(`~/.local/share/opengamepadui/butler/wrappers/wine`), without Wine's Mono and
-Gecko install prompts. HTML games, soundtracks and other uploads that aren't
-builds are never offered.
+HTML games, soundtracks and other uploads that aren't builds are never offered.
+
+### Windows builds
+
+Windows builds are offered too, after the native ones, and run through
+[umu](https://github.com/Open-Wine-Components/umu-launcher) from
+[Open Wine Components](https://openwinecomponents.org): Proton inside the Steam
+Runtime, without Steam. Nothing has to be set up:
+
+- If umu isn't installed, the plugin downloads umu's release (a Python zipapp,
+  checked against its published SHA-256) into
+  `~/.local/share/opengamepadui/butler/bin` and keeps it up to date. It needs
+  `python3`. A `umu-run` you installed yourself (in
+  `~/.local/share/opengamepadui/libexec`, `~/.local/bin` or on `PATH`) is used
+  instead, and then nothing is downloaded.
+- The first start of a Windows game downloads Proton and the Steam Runtime
+  into `~/.local/share/umu`, which takes a few minutes.
+- Each game gets its own prefix in
+  `~/.local/share/opengamepadui/butler/wrappers/umu/prefixes/<game id>`, kept
+  across reinstalls. Proton's logs go to `.../wrappers/umu/logs`.
+- Without umu, `wine` is used when it's installed, with one shared prefix in
+  `.../wrappers/wine`.
+
+You can tell which way a game runs: the install dropdown marks Windows builds
+("· Windows, through umu (Proton)"), and starting one shows a notification
+saying it runs through umu. Native games start without one.
+
+Turn off **Offer Windows builds** in the plugin settings to hide Windows-only
+games and stop installing umu. Windows games that are already installed still
+start.
+
+Updates of Windows builds need a butler that knows umu (butler releases after
+15.32.0) or `wine` on `PATH`. Older butler releases don't list them.
 
 ## Updates
 
@@ -37,12 +65,14 @@ If a game fails to start, a dialog explains why. Shared libraries a game needs
 (for example `libvlc.so.5`) go in `~/.local/share/opengamepadui/lib`. libvlc
 also needs its plugins, in `lib/vlc/plugins`. Runtimes
 for LÖVE and Java games (`love`, `java`) go in
-`~/.local/share/opengamepadui/libexec`.
+`~/.local/share/opengamepadui/libexec`. If a Windows build fails to start, the
+dialog says where umu's logs are.
 
 ## Requirements
 
 The [OpenGamepadUI requirements](https://github.com/ShadowBlip/OpenGamepadUI#requirements),
-plus `unzip`, used to extract the downloaded `butler`.
+plus `unzip`, used to extract the downloaded `butler`, and `python3` and `tar`
+for umu (Windows builds).
 
 ## Building
 

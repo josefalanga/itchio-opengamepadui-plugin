@@ -10,6 +10,7 @@ extends NodeThread
 const ButlerInstaller := preload("res://plugins/itch/core/butler_installer.gd")
 const DownloadStaging := preload("res://plugins/itch/core/download_staging.gd")
 const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
+const ProgramSearch := preload("res://plugins/itch/core/program_search.gd")
 
 ## Separator between an upload name and its size in the install-options
 ## dropdown, e.g. "bubble-tower-linux.zip  (31.3 MB)".
@@ -27,6 +28,7 @@ const CONNECT_TIMEOUT_MS := 1000
 const CONNECT_POLL_INTERVAL_MS := 20
 const NEWLINE_BYTE := 10
 const UNKNOWN_GAME_TITLE := "Unknown itch.io game"
+const ENV_COMMAND := "env"
 const BUTLERD_LISTEN_NOTIFICATION := "butlerd/listen-notification"
 const PROGRESS_NOTIFICATION := "Progress"
 ## JSON-RPC's "method not found" error code, sent back for butlerd requests
@@ -111,7 +113,11 @@ func _start_butlerd() -> bool:
 	var butler_bin := await _butler_installer.ensure_butler()
 	if butler_bin == "":
 		return false
-	proc = InteractiveProcess.new(butler_bin, _butlerd_arguments())
+	# Started through `env` to give butlerd the PATH the plugin finds runners
+	# in, so butlerd offers, lists and updates the same Windows builds.
+	var butlerd_path := ":".join(ProgramSearch.search_dirs())
+	logger.info("Starting butlerd with PATH=" + butlerd_path)
+	proc = InteractiveProcess.new(ENV_COMMAND, ["PATH=" + butlerd_path, butler_bin] + _butlerd_arguments())
 	if proc.start() != OK:
 		logger.error("Unable to spawn butlerd")
 		return false
@@ -523,18 +529,40 @@ func get_installable_uploads(game_id: int) -> Array:
 ## butlerd's "compatible" also keeps uploads that aren't builds (HTML games,
 ## soundtracks, source code, ...). Those are never offered.
 func _get_installable_uploads(game_id: int) -> Array:
-	var result := await _fetch("Fetch.GameUploads", {"gameId": game_id, "compatible": true})
+	var offered_platforms := HostPlatforms.offered_platforms()
+	var uploads := await _fetch_game_uploads(game_id, true)
+	if offered_platforms.has(HostPlatforms.WINDOWS_PLATFORM):
+		# butlerd counts Windows builds as compatible only when it found a
+		# runner itself, and which runners it knows depends on its version.
+		uploads = _with_uploads_appended(uploads, await _fetch_game_uploads(game_id, false))
 	var native_uploads := []
 	var other_platform_uploads := []
-	for upload in result.get("uploads", []):
+	for upload in uploads:
 		if HostPlatforms.lists_native_platform(upload):
 			native_uploads.append(upload)
-		elif HostPlatforms.lists_runnable_platform(upload):
+		elif HostPlatforms.lists_any_platform(upload, offered_platforms):
 			other_platform_uploads.append(upload)
 		else:
-			logger.info("Game " + str(game_id) + ": upload '" + str(upload.get("filename", "")) + "' (type " + str(upload.get("type", "")) + ") is not a build for " + ", ".join(HostPlatforms.runnable_platforms()) + ", not offered.")
+			logger.info("Game " + str(game_id) + ": upload '" + str(upload.get("filename", "")) + "' (type " + str(upload.get("type", "")) + ") is not a build for " + ", ".join(offered_platforms) + ", not offered.")
 	logger.info("Game " + str(game_id) + ": " + str(native_uploads.size()) + " native and " + str(other_platform_uploads.size()) + " other platform upload(s) installable.")
 	return native_uploads + other_platform_uploads
+
+
+func _fetch_game_uploads(game_id: int, only_compatible: bool) -> Array:
+	var result := await _fetch("Fetch.GameUploads", {"gameId": game_id, "compatible": only_compatible})
+	return result.get("uploads", [])
+
+
+## `uploads`, then the ones of `more_uploads` it doesn't have yet.
+func _with_uploads_appended(uploads: Array, more_uploads: Array) -> Array:
+	var upload_ids := {}
+	for upload in uploads:
+		upload_ids[int(upload.get("id", 0))] = true
+	var merged_uploads := uploads.duplicate()
+	for upload in more_uploads:
+		if not upload_ids.has(int(upload.get("id", 0))):
+			merged_uploads.append(upload)
+	return merged_uploads
 
 
 ## Every install location, the default one first so OpenGamepadUI's picker

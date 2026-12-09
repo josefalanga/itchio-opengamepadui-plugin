@@ -97,6 +97,12 @@ layout_mode = 2
 text = "Only show games available on this platform"
 button_pressed = true
 
+[node name="OfferWindowsBuilds" parent="ContentContainer/LibrarySection" instance=ExtResource("4")]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Offer Windows builds, run through umu (Proton)"
+button_pressed = true
+
 [node name="ShowPurchases" parent="ContentContainer/LibrarySection" instance=ExtResource("4")]
 unique_name_in_owner = true
 layout_mode = 2

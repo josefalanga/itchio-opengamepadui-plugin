@@ -9,7 +9,8 @@ extends Node
 
 const LaunchResolver := preload("res://plugins/itch/core/launch_resolver.gd")
 const ModalDialog := preload("res://plugins/itch/core/modal_dialog.gd")
-const HostPlatforms := preload("res://plugins/itch/core/host_platforms.gd")
+const ProgramSearch := preload("res://plugins/itch/core/program_search.gd")
+const WindowsRunners := preload("res://plugins/itch/core/windows_runners.gd")
 
 const CHECK_INTERVAL_SEC := 2.0
 ## How long a game may run without a window before it counts as failed.
@@ -86,8 +87,11 @@ func _diagnose_failed_start(item: LibraryLaunchItem) -> String:
 		return "No launch command was set for this game. Reinstall it to repair the install."
 	if not FileAccess.file_exists(command):
 		return "Executable not found: " + command + ". Reinstall the game to repair the install."
-	if not HostPlatforms.is_runnable_file(command):
+	if not ProgramSearch.is_runnable_file(command):
 		return "Executable is missing the execute permission: " + command
+	var windows_runner := WindowsRunners.runner_named(item.metadata.get(LaunchResolver.WINDOWS_RUNNER_METADATA_KEY, ""))
+	if not windows_runner.is_empty():
+		return _diagnose_failed_windows_start(item, windows_runner)
 	var missing_libraries := _missing_shared_libraries(command)
 	if missing_libraries != "":
 		return "Missing shared libraries: " + missing_libraries + ". Drop the .so files into " + LaunchResolver.user_library_dir() + " and launch again."
@@ -95,6 +99,28 @@ func _diagnose_failed_start(item: LibraryLaunchItem) -> String:
 	if game_file != "" and not FileAccess.file_exists(game_file):
 		return "Game file not found: " + game_file + ". Reinstall the game."
 	return "The game exited before opening a window. Command was: " + command
+
+
+## Windows builds fail inside the runner, which `ldd` can't look into: the
+## runner's log says why.
+func _diagnose_failed_windows_start(item: LibraryLaunchItem, windows_runner: Dictionary) -> String:
+	var game_file := _windows_game_file(item)
+	if not FileAccess.file_exists(game_file):
+		return "Game file not found: " + game_file + ". Reinstall the game."
+	var reason: String = "The Windows build exited before opening a window. It ran through " + windows_runner["label"] + "."
+	var log_dir := WindowsRunners.log_dir_for(windows_runner)
+	if log_dir != "":
+		reason += " Its logs are in " + log_dir
+	return reason
+
+
+## The .exe a runner runs: its first argument, relative to the game's folder
+## for runners that need it that way.
+func _windows_game_file(item: LibraryLaunchItem) -> String:
+	if item.args.is_empty():
+		return ""
+	var game_file: String = item.args[0]
+	return game_file if game_file.is_absolute_path() else "/".join([item.cwd, game_file])
 
 
 ## The file a runtime runs, e.g. the .jar in `java -jar game.jar`: its first
